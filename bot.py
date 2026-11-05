@@ -1,5 +1,5 @@
 # ============================================================
-# bot.py - نسخه ۹.۴.۳ (اتصال اتمیک و قابل‌اعتماد حساب بله هنگام ورود)
+# bot.py - نسخه ۹.۵ (مرکز مستقل گزارش‌های متنی و تصویری ۱۴۰۵۰۸۱۴)
 # ============================================================
 import os
 import time
@@ -3597,6 +3597,548 @@ VISUAL_REPORT_BUTTONS = {
     "🚨 نمودار هشدار شعب": "risk_map",
 }
 
+"""Read-only reporting centre. No schema changes, writes, or bot startup side effects."""
+import io
+import math
+import os
+import threading
+from datetime import datetime, timedelta
+from decimal import Decimal
+from zoneinfo import ZoneInfo
+
+import jdatetime
+import arabic_reshaper
+from bidi.algorithm import get_display
+from matplotlib.figure import Figure
+from matplotlib.backends.backend_agg import FigureCanvasAgg
+from matplotlib.font_manager import FontProperties, findfont
+from matplotlib.ticker import StrMethodFormatter
+
+r1405_TITLE = '۱۴۰۵۰۸۱۴'
+r1405_BACK = '🔙 خروج از بخش ۱۴۰۵۰۸۱۴'
+r1405_TZ = ZoneInfo('Asia/Tehran')
+r1405_LOCK = threading.Lock()
+r1405_REPORTS = {
+    'نمای مدیریتی': 'dashboard', 'سهم شعب در تغییرات': 'change',
+    'پایداری عملکرد': 'stability', 'تمرکز وصول': 'concentration',
+    'مقایسه دوره‌های هم‌اندازه': 'comparison', 'تطبیق و کیفیت آمار': 'accuracy',
+    'وضعیت اهداف': 'targets', 'مسیر تجمعی هدف': 'trajectory',
+    'کارنامه دوره مسئولیت': 'tenure', 'تقویم عملکرد': 'calendar',
+    'رکوردهای دوره': 'records', 'پوشش اطلاعات': 'coverage',
+    'افت پیوسته و نیاز به بررسی': 'attention',
+}
+r1405_SOURCES = {'📌 منبع: واقعی': 'actual', '📌 منبع: ثبت معاونین': 'recorded'}
+r1405_PERIODS = {'📅 ۷ روز کاری': '7', '📅 ۳۰ روز کاری': '30', '📅 ماه جاری': 'month'}
+
+
+def r1405_shamsi(day):
+    return jdatetime.date.fromgregorian(date=day).strftime('%Y/%m/%d')
+
+
+def r1405_gregorian(value):
+    return jdatetime.date(*map(int, value.split('/'))).togregorian()
+
+
+def r1405_money(value):
+    return f'{Decimal(value) / Decimal(1000000):,.2f}'
+
+
+def r1405_growth(current, previous):
+    # Percent growth is misleading for zero and negative bases.
+    return f'{(current - previous) / previous * 100:+.1f}٪' if previous > 0 else 'نامعین (مبنای صفر/منفی)'
+
+
+def r1405_working(day, holidays):
+    return day.weekday() != 4 and r1405_shamsi(day) not in holidays
+
+
+def r1405_periods(today, period, holidays):
+    if period == 'month':
+        start = r1405_gregorian(r1405_shamsi(today)[:8] + '01')
+        current = [r1405_shamsi(start + timedelta(days=i)) for i in range((today-start).days+1)
+                   if r1405_working(start + timedelta(days=i), holidays)]
+        # Same number of working days from the start of the preceding Jalali month.
+        previous_end = start - timedelta(days=1)
+        previous_start = r1405_gregorian(r1405_shamsi(previous_end)[:8] + '01')
+        prior = [r1405_shamsi(previous_start + timedelta(days=i))
+                 for i in range((previous_end-previous_start).days+1)
+                 if r1405_working(previous_start + timedelta(days=i), holidays)]
+        size = min(len(current), len(prior))
+        return current[:size], prior[:size]
+    count = int(period)
+    dates, day = [], today
+    for _ in range(3000):
+        if r1405_working(day, holidays):
+            dates.append(r1405_shamsi(day))
+        if len(dates) == count * 2:
+            break
+        day -= timedelta(days=1)
+    return sorted(dates[:count]), sorted(dates[count:count*2])
+
+
+def r1405_keyboard():
+    rows = [[{'text': key} for key in r1405_SOURCES], [{'text': key} for key in r1405_PERIODS],
+            [{'text': '🏢 انتخاب شعبه ۱۴۰۵۰۸۱۴'}]]
+    rows += [[{'text': '📝 ' + label}, {'text': '🖼 ' + label}] for label in r1405_REPORTS]
+    rows.append([{'text': r1405_BACK}])
+    return {'keyboard': rows, 'resize_keyboard': True}
+
+
+def r1405_read_snapshot(api, user, selection):
+    """A consistent read-only snapshot, with fresh database authorization on each request."""
+    conn = api['get_db_connection']()
+    try:
+        # SET TRANSACTION applies only to this transaction, never to subsequent pool users.
+        conn.rollback()
+        with conn.cursor() as cur:
+            cur.execute('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY')
+            cur.execute("SET LOCAL statement_timeout = '15000ms'")
+            cur.execute('SELECT id, role, branch_id, is_super_admin FROM users WHERE id=%s AND telegram_id=%s AND is_active=TRUE',
+                        (user['db_id'], selection['chat_id']))
+            actor = cur.fetchone()
+            if not actor:
+                raise ValueError('دسترسی حساب قابل تأیید نیست؛ دوباره وارد شوید.')
+            manager = actor[1] == 'admin' or actor[3]
+            branch_id = selection.get('branch_id') if manager else actor[2]
+            if not manager and branch_id is None:
+                raise ValueError('شعبه‌ای برای حساب شما تعیین نشده است.')
+            cur.execute('SELECT id, name FROM branches WHERE (%s IS NULL OR id=%s) ORDER BY name',
+                        (branch_id, branch_id))
+            branches = dict(cur.fetchall())
+            if not branches:
+                raise ValueError('شعبه‌ای در محدوده دسترسی وجود ندارد.')
+            ids = list(branches)
+            cur.execute('SELECT shamsi_date FROM holidays')
+            holidays = {row[0] for row in cur.fetchall()}
+            now = datetime.now(r1405_TZ)
+            current, previous = r1405_periods(now.date(), selection.get('period', '7'), holidays)
+            if not current:
+                raise ValueError('هنوز روز کاری قابل مقایسه‌ای در این دوره وجود ندارد.')
+            cur.execute('SELECT branch_id, target_amount, target_date, created_at FROM branch_targets '
+                        'WHERE is_active=TRUE AND branch_id=ANY(%s) ORDER BY created_at, id', (ids,))
+            targets = []
+            for bid, amount, end, created in cur.fetchall():
+                start = r1405_shamsi(created.astimezone(r1405_TZ).date() if created.tzinfo else created.date())
+                targets.append({'bid': bid, 'amount': int(amount), 'start': start, 'end': end})
+            lower = min(previous + current + [t['start'] for t in targets])
+            today = r1405_shamsi(now.date())
+            cur.execute('SELECT branch_id, shamsi_date, total_actual, updated_at FROM actual_stats '
+                        'WHERE branch_id=ANY(%s) AND shamsi_date BETWEEN %s AND %s', (ids, lower, today))
+            actual_rows = cur.fetchall()
+            cur.execute('SELECT branch_id, shamsi_date, total_amount, recorded_by, created_at, updated_at '
+                        'FROM collections WHERE branch_id=ANY(%s) AND shamsi_date BETWEEN %s AND %s',
+                        (ids, lower, today))
+            recorded_rows = cur.fetchall()
+            cur.execute('SELECT a.deputy_id, u.full_name, a.branch_id, a.effective_from, a.effective_to '
+                        'FROM deputy_branch_assignments a JOIN users u ON u.id=a.deputy_id '
+                        'WHERE a.branch_id=ANY(%s) AND a.effective_from<=%s '
+                        'AND (a.effective_to IS NULL OR a.effective_to>=%s) ORDER BY a.effective_from, a.id',
+                        (ids, max(current), min(current)))
+            assignments = cur.fetchall()
+        return {'branches': branches, 'current': current, 'previous': previous,
+                'actual': {(r[0], r[1]): int(r[2]) for r in actual_rows},
+                'recorded': {(r[0], r[1]): int(r[2]) for r in recorded_rows},
+                'records': recorded_rows, 'assignments': assignments, 'targets': targets,
+                'holidays': holidays, 'now': now, 'today': today,
+                'updated': max([r[3] for r in actual_rows if r[3]] +
+                               [r[5] for r in recorded_rows if r[5]], default=None),
+                'source': selection.get('source', 'actual')}
+    finally:
+        try:
+            conn.rollback()
+        finally:
+            api['return_db_connection'](conn)
+
+
+def r1405_metrics(data):
+    source = data[data['source']]
+    rows = []
+    for bid, name in data['branches'].items():
+        current = [source[bid, d] for d in data['current'] if (bid, d) in source]
+        previous = [source[bid, d] for d in data['previous'] if (bid, d) in source]
+        # Compare only fully covered branches; absent observations are never zero-filled.
+        complete = len(current) == len(data['current']) and len(previous) == len(data['previous'])
+        pairs = [(data['recorded'][bid, d], data['actual'][bid, d]) for d in data['current']
+                 if (bid, d) in data['actual'] and (bid, d) in data['recorded']]
+        mean = sum(current)/len(current) if current else 0
+        sd = math.sqrt(sum((v-mean)**2 for v in current)/len(current)) if current else 0
+        rows.append({'id': bid, 'name': name, 'current': sum(current), 'previous': sum(previous),
+                     'count': len(current), 'prior_count': len(previous), 'complete': complete,
+                     'delta': sum(current)-sum(previous), 'values': current, 'sd': sd,
+                     'pairs': pairs, 'error': sum(abs(a-b) for a, b in pairs),
+                     'bias': sum(a-b for a, b in pairs)})
+    return rows
+
+
+def r1405_target_metrics(data):
+    result = []
+    for target in data['targets']:
+        start, end = r1405_gregorian(target['start']), r1405_gregorian(target['end'])
+        if end < start or target['amount'] <= 0:
+            continue
+        elapsed_end = min(end, data['now'].date())
+        days = [start + timedelta(days=i) for i in range((end-start).days+1)]
+        workdays = [d for d in days if r1405_working(d, data['holidays'])]
+        elapsed = [r1405_shamsi(d) for d in workdays if d <= elapsed_end]
+        source = data[data['source']]
+        observed = {d: source[target['bid'], d] for d in map(r1405_shamsi, days)
+                    if d <= r1405_shamsi(elapsed_end) and (target['bid'], d) in source}
+        amount = sum(observed.values())  # Includes actual observations on holidays as well.
+        expected = 100*len(elapsed)/len(workdays) if workdays else 0
+        missing = sum((target['bid'], d) not in source for d in elapsed)
+        remaining = sum(d > data['now'].date() for d in workdays)
+        result.append(dict(target, name=data['branches'][target['bid']], collected=amount,
+                           percent=100*amount/target['amount'], expected=expected, missing=missing,
+                           remaining=remaining, required=max(0, target['amount']-amount)/remaining if remaining else None,
+                           days=days, observed=observed, workdays=workdays))
+    return result
+
+
+def r1405_build_report(data, key):
+    rows = r1405_metrics(data)
+    source_name = 'واقعی ثبت‌شده توسط سوپرادمین' if data['source']=='actual' else 'ثبت معاونین'
+    if key == 'accuracy':
+        source_name = 'تطبیق واقعی و ثبت معاونین، فقط روزهای مشترک'
+    elif key == 'tenure':
+        source_name = 'ثبت معاونین در بازه انتصاب معتبر'
+    dates = data['current']
+    count, expected = sum(r['count'] for r in rows), len(rows)*len(dates)
+    previous = data['previous']
+    updated = data['updated'].astimezone(r1405_TZ).strftime('%Y-%m-%d %H:%M') if data['updated'] else 'نامشخص'
+    title = next(k for k, v in r1405_REPORTS.items() if v == key)
+    scope_name = '، '.join(data['branches'].values()) if len(data['branches'])==1 else f'{len(data["branches"])} شعبه'
+    lines = [f'۱۴۰۵۰۸۱۴ | {title}', f'محدوده: {scope_name}', f'منبع: {source_name} | واحد: میلیون ریال',
+             f'دوره: {dates[0]} تا {dates[-1]} ({len(dates)} روز کاری)',
+             f'مقایسه: {previous[0]} تا {previous[-1]} ({len(previous)} روز کاری)',
+             f'پوشش: {count}/{expected} شعبه‌روز؛ {"کامل" if count==expected else "ناقص؛ جمع‌ها موقت‌اند"}',
+             f'آخرین تغییر داده در محدوده خوانده‌شده (میلادی): {updated}',
+             f'تولید: {data["today"]} ساعت {data["now"]:%H:%M} تهران',
+             'جمعه و تعطیلات ثبت‌شده از دوره‌های مقایسه حذف شده‌اند؛ امروز ممکن است هنوز تکمیل نشده باشد.']
+    spec = {'kind': 'bars', 'title': title, 'labels': [], 'values': [], 'unit': 'میلیون ریال',
+            'source_name': source_name, 'scope_name': scope_name}
+    def bars(items, field, unit='میلیون ریال', scale=1000000):
+        spec.update(labels=[r['name'] for r in items], values=[r[field]/scale for r in items], unit=unit)
+    comparable = [r for r in rows if r['complete']]
+    if key == 'dashboard':
+        total = sum(r['current'] for r in rows)
+        delta = sum(r['delta'] for r in comparable)
+        lines += [f'جمع مشاهده‌شده: {r1405_money(total)}',
+                  f'تغییر روی {len(comparable)} شعبه با پوشش کامل دو دوره: {r1405_money(delta)}',
+                  f'شعب با افت دو دوره: {sum(r["delta"]<0 for r in comparable)}',
+                  f'اهداف فعال در محدوده: {len(data["targets"])}']
+        ordered = sorted((r for r in rows if r['count']), key=lambda r:r['current'], reverse=True)
+        bars(ordered, 'current')
+        spec['summary'] = f'جمع مشاهده‌شده: {r1405_money(total)} میلیون ریال\nپوشش {count}/{expected} | تغییر شعب کامل: {r1405_money(delta)}'
+        for r in ordered:
+            lines.append(f'{r["name"]}: {r1405_money(r["current"])} | پوشش {r["count"]}/{len(dates)}')
+        lines.append('شعب بدون هیچ داده: '+('، '.join(r['name'] for r in rows if not r['count']) or 'ندارد'))
+    elif key in ('change', 'comparison'):
+        lines += ['مقایسه فقط شعب دارای پوشش کامل هر دو دوره؛ حذف‌شده‌ها: ' +
+                  ('، '.join(r['name'] for r in rows if not r['complete']) or 'هیچ‌کدام')]
+        ordered = sorted(comparable, key=lambda r:r['delta'], reverse=True)
+        bars(ordered, 'delta')
+        spec['kind'] = 'waterfall' if key=='change' else 'grouped'
+        if key=='comparison':
+            spec.update(values=[r['current']/1e6 for r in ordered], values2=[r['previous']/1e6 for r in ordered],
+                        series=['دوره جاری', 'دوره قبل'])
+        for r in ordered:
+            lines.append(f'{r["name"]}: جاری {r1405_money(r["current"])} | قبل {r1405_money(r["previous"])} | '
+                         f'تغییر {r1405_money(r["delta"])} | رشد {r1405_growth(r["current"],r["previous"])}')
+        lines.append('این گزارش سهم عددی تغییر را نشان می‌دهد؛ علت عملکرد افراد از آن استنباط نمی‌شود.')
+    elif key == 'stability':
+        valid = [r for r in rows if r['count']==len(dates) and r['count']>=5]
+        bars(sorted(valid, key=lambda r:r['sd']), 'sd')
+        lines += ['نمودار: انحراف معیار مبلغ روزانه؛ کمتر یعنی نوسان مبلغ کمتر، نه الزاماً عملکرد بهتر.']
+        for r in valid:
+            positive = sum(max(0, v) for v in r['values'])
+            share = max(r['values'])/positive*100 if positive else None
+            lines.append(f'{r["name"]}: نوسان {r1405_money(r["sd"])} | روز مثبت {sum(v>0 for v in r["values"])} '
+                         f'| روز منفی {sum(v<0 for v in r["values"])} | سهم بهترین روز از مقادیر مثبت: '
+                         + (f'{share:.1f}٪' if share is not None else 'نامعین'))
+        lines.append('فقط شعب با حداقل ۵ روز و پوشش کامل دوره وارد تحلیل شده‌اند.')
+    elif key == 'concentration':
+        ordered = sorted((r for r in rows if r['count']), key=lambda r:r['current'], reverse=True)
+        bars(ordered, 'current')
+        positive = sum(max(0,r['current']) for r in rows)
+        negative = sum(min(0,r['current']) for r in rows)
+        lines += [f'جمع خالص مشاهده‌شده: {r1405_money(positive+negative)}؛ جمع شعب با خالص منفی: {r1405_money(negative)}',
+                  'سهم‌ها بر مبنای جمع خالص مثبت شعب محاسبه می‌شوند؛ مقادیر منفی در نمودار باقی می‌مانند.']
+        for n in (3,5):
+            share = sum(max(0,r['current']) for r in ordered[:n])/positive*100 if positive else None
+            lines.append(f'سهم {n} شعبه اول: '+(f'{share:.1f}٪' if share is not None else 'نامعین'))
+        if ordered:
+            lines.append(f'جمع بدون {ordered[0]["name"]}: {r1405_money(positive+negative-ordered[0]["current"])}')
+    elif key == 'accuracy':
+        valid = [r for r in rows if r['pairs']]
+        spec.update(kind='grouped', labels=[r['name'] for r in valid],
+                    values=[sum(a for a,b in r['pairs'])/1e6 for r in valid],
+                    values2=[sum(b for a,b in r['pairs'])/1e6 for r in valid], series=['ثبت معاونین','واقعی'])
+        lines += ['تطبیق مستقل از منبع انتخابی، فقط روی روزهای دارای هر دو نوع آمار است.',
+                  'جمع قدرمطلق اختلاف مانع پنهان‌شدن خطاهای مثبت و منفی پشت یکدیگر می‌شود.']
+        for r in valid:
+            denominator = sum(abs(b) for a,b in r['pairs'])
+            ratio = f'{100*r["error"]/denominator:.1f}٪' if denominator else 'نامعین (واقعی صفر)'
+            lines.append(f'{r["name"]}: {len(r["pairs"])} روز مشترک | اختلاف خالص {r1405_money(r["bias"])} '
+                         f'| مجموع خطای مطلق {r1405_money(r["error"])} | نسبت خطا {ratio}')
+            old_pairs = [(data['recorded'][r['id'], d], data['actual'][r['id'], d]) for d in previous
+                         if (r['id'], d) in data['actual'] and (r['id'], d) in data['recorded']]
+            if len(old_pairs)==len(previous) and len(r['pairs'])==len(dates):
+                old_error = sum(abs(a-b) for a,b in old_pairs)
+                lines.append(f'  تغییر میانگین خطای مطلق نسبت به دوره قبل: {r1405_money((r["error"]-old_error)/len(dates))}')
+            else:
+                lines.append('  روند دقت: پوشش دو دوره برای مقایسه کامل نیست.')
+    elif key in ('targets','trajectory'):
+        targets = r1405_target_metrics(data)
+        lines += ['هدف از تاریخ ایجاد تا سررسید سنجیده می‌شود؛ مبالغ ثبت‌شده در تعطیلات نیز در وصول هدف حساب می‌شوند.',
+                  'مسیر مرجع خطی است و پیش‌بینی قطعی نیست. مبنای هدف، منبع انتخابی بالای گزارش است.']
+        spec.update(kind='grouped', labels=[t['name'] for t in targets],
+                    values=[t['percent'] for t in targets], values2=[t['expected'] for t in targets],
+                    series=['تحقق مشاهده‌شده','زمان کاری سپری‌شده'], unit='درصد')
+        for t in targets:
+            lines.append(f'{t["name"]}: هدف {r1405_money(t["amount"])} | وصول {r1405_money(t["collected"])} '
+                         f'| تحقق {t["percent"]:.1f}٪ | زمان {t["expected"]:.1f}٪ '
+                         f'| روز کاری فاقد داده {t["missing"]} | سررسید {t["end"]} '
+                         f'| نیاز روزانه از فردا: '+(r1405_money(t['required']) if t['required'] is not None else 'روز کاری باقی نمانده'))
+        if key=='trajectory':
+            if len(data['branches']) != 1:
+                lines.append('برای نمودار مسیر تجمعی، ابتدا یک شعبه انتخاب کنید؛ فعلاً نمای اهداف نمایش داده می‌شود.')
+            elif len(targets)==1:
+                t = targets[0]
+                labels, values, reference = [], [], []
+                total, missing = 0, False
+                denominator = len(t['workdays'])
+                for day in t['days']:
+                    d = r1405_shamsi(day)
+                    labels.append(d)
+                    if d <= data['today']:
+                        if r1405_working(day,data['holidays']) and d not in t['observed']:
+                            missing = True
+                        total += t['observed'].get(d,0)
+                        values.append(float('nan') if missing else total/1e6)
+                    else:
+                        values.append(float('nan'))
+                    reference.append(t['amount']/1e6 * sum(w<=day for w in t['workdays'])/denominator if denominator else 0)
+                spec.update(kind='line', labels=labels, values=values, values2=reference,
+                            series=['تجمعی کامل تا اولین داده مفقود','مسیر مرجع'], unit='میلیون ریال')
+                lines.append('مسیر تجمعی از اولین روز کاری فاقد داده قطع می‌شود تا کمبود داده صفر فرض نشود.')
+            elif len(targets)>1:
+                lines.append('چند هدف فعال برای این شعبه یافت شد؛ مسیر تجمعی مبهم است و نمودار مقایسه نمایش داده می‌شود.')
+    elif key == 'tenure':
+        labels, values = [], []
+        lines += ['مبنای کارنامه: مبالغ ثبت‌شده با شناسه همان معاون، داخل بازه انتصاب و دوره انتخابی؛ نه کل وصول شعبه.',
+                  'بازه‌های انتصاب هم‌پوشان از انتساب کنار گذاشته می‌شوند؛ سوابق بدون انتصاب معتبر نسبت داده نمی‌شوند.']
+        for uid, name, bid, start, end in data['assignments']:
+            matching = []
+            for r in data['records']:
+                if r[0]!=bid or r[3]!=uid or r[1] not in dates or not (start<=r[1]<=(end or data['today'])):
+                    continue
+                owners = [a for a in data['assignments'] if a[2]==bid and a[3]<=r[1]<=(a[4] or data['today'])]
+                if len(owners)==1:
+                    matching.append(r)
+            total = sum(r[2] for r in matching)
+            label = f'{name} / {data["branches"][bid]} / {start}'
+            labels.append(label); values.append(total/1e6)
+            lines.append(f'{label} تا {end or "اکنون"}: {len(matching)} ثبت | {r1405_money(total)}')
+        spec.update(labels=labels, values=values)
+    elif key == 'calendar':
+        start, end = r1405_gregorian(dates[0]), r1405_gregorian(dates[-1])
+        calendar = [r1405_shamsi(start+timedelta(days=i)) for i in range((end-start).days+1)]
+        spec.update(kind='heatmap', labels=list(data['branches'].values()), dates=calendar,
+                    matrix=[[data[data['source']].get((bid,d)) for d in calendar] for bid in data['branches']],
+                    holidays=[not r1405_working(r1405_gregorian(d),data['holidays']) for d in calendar])
+        lines += ['در تصویر: × بدون داده؛ — تعطیل بدون داده؛ ۰ صفر ثبت‌شده؛ رنگ‌ها مبلغ واقعی با علامت را نشان می‌دهند.',
+                  'داده‌های موجود روزهای تعطیل در تقویم دیده می‌شوند، ولی وارد جمع دوره کاری نمی‌شوند.']
+        for day in calendar:
+            values = [data[data['source']][bid,day] for bid in data['branches'] if (bid,day) in data[data['source']]]
+            lines.append(f'{day}: جمع مشاهده‌شده {r1405_money(sum(values))} | پوشش {len(values)}/{len(rows)}'
+                         + (' | تعطیل' if not r1405_working(r1405_gregorian(day),data['holidays']) else ''))
+    elif key == 'records':
+        valid = [dict(r, best=max(r['values'])) for r in rows if r['values']]
+        bars(valid,'best')
+        for r in valid:
+            lines.append(f'{r["name"]}: بهترین روزِ همین دوره {r1405_money(r["best"])} | '
+                         f'کمترین {r1405_money(min(r["values"]))} | میانگین روزهای دارای داده {r1405_money(r["current"]/r["count"])}')
+        lines.append('این رکوردها فقط مربوط به دوره انتخابی‌اند، نه تمام تاریخ شعبه.')
+    elif key == 'coverage':
+        valid = [dict(r, coverage=100*r['count']/len(dates)) for r in rows]
+        bars(valid,'coverage','درصد',1)
+        for r in rows:
+            missing = [d for d in dates if (r['id'],d) not in data[data['source']]]
+            lines.append(f'{r["name"]}: {r["count"]}/{len(dates)} | فاقد داده: '+('، '.join(missing) or 'ندارد'))
+        lines.append('پوشش بر اساس فهرست فعلی شعب است؛ برای شعب تازه‌تأسیس، روزهای قبل از شروع فعالیت نیازمند بررسی‌اند.')
+    elif key == 'attention':
+        entries=[]
+        for r in rows:
+            last = dates[-3:]
+            source = data[data['source']]
+            values = [source[r['id'],d] for d in last if (r['id'],d) in source]
+            falling = len(values)==3 and values[0]>values[1]>values[2]
+            if falling:
+                entries.append(dict(r, decline=values[-1]-values[0]))
+            reasons=[]
+            if falling:
+                reasons.append('کاهش مبلغ در سه روز کاری آخر')
+            if r['count']<len(dates):
+                reasons.append(f'{len(dates)-r["count"]} روز فاقد آمار')
+            if r['complete'] and r['delta']<0:
+                reasons.append('جمع دوره کمتر از دوره قبل')
+            if reasons:
+                lines.append(r['name']+': '+'؛ '.join(reasons))
+        bars(entries,'decline')
+        lines.append('نمودار فقط تغییر اولین تا آخرین روز در شعب دارای افت سه‌روزه را نشان می‌دهد؛ این نشانه نیاز به بررسی است، نه قضاوت درباره افراد.')
+    return '\n'.join(lines), spec
+
+
+def r1405_rtl(text):
+    # Exactly one shaping/bidi pass, only at the final Matplotlib text boundary.
+    return '\n'.join(get_display(arabic_reshaper.reshape(line), base_dir='R') for line in str(text).split('\n'))
+
+
+def r1405_render(spec, footer):
+    """No Chrome, network downloads, pyplot global state, or silent blank output."""
+    font_path = os.getenv('PERSIAN_FONT_PATH') or findfont('DejaVu Sans')
+    font = FontProperties(fname=font_path)
+    from matplotlib.ft2font import FT2Font
+    if not all(ord(c) in FT2Font(font_path).get_charmap() for c in 'پچژگیک'):
+        raise ValueError('فونت انتخابی حروف فارسی ندارد؛ PERSIAN_FONT_PATH را اصلاح کنید.')
+    labels = spec['labels']
+    if not labels:
+        raise ValueError('داده کافی برای این نمودار وجود ندارد؛ توضیح گزارش متنی را ببینید.')
+    images = []
+    with r1405_LOCK:
+        for start in range(0,len(labels),10) if spec['kind']!='line' else [0]:
+            stop = min(start+10,len(labels)) if spec['kind']!='line' else len(labels)
+            import textwrap
+            names = ['\n'.join(textwrap.wrap(str(name), width=34)) for name in labels[start:stop]] if spec['kind']!='line' else labels[start:stop]
+            fig = Figure(figsize=(12, max(6, len(names)*.55+3) if spec['kind']!='line' else 7), dpi=130)
+            FigureCanvasAgg(fig)
+            ax = fig.subplots()
+            kind = spec['kind']
+            if kind=='heatmap':
+                import numpy as np
+                matrix = spec['matrix'][start:stop]
+                values = np.array([[float('nan') if v is None else v/1e6 for v in row] for row in matrix])
+                limit = max(1, max((abs(v/1e6) for row in spec['matrix'] for v in row if v is not None),default=1))
+                cmap = __import__('matplotlib').colormaps['RdYlGn'].copy(); cmap.set_bad('#e5e7eb')
+                im = ax.imshow(values, cmap=cmap, vmin=-limit,vmax=limit,aspect='auto')
+                fig.colorbar(im,ax=ax).ax.yaxis.set_major_formatter(StrMethodFormatter('{x:,.0f}'))
+                step=max(1,len(spec['dates'])//10)
+                ax.set_xticks(list(range(0,len(spec['dates']),step)), [d[5:] for d in spec['dates'][::step]],rotation=45)
+                for y,row in enumerate(matrix):
+                    for x,v in enumerate(row):
+                        if v is None or v==0:
+                            ax.text(x,y,('—' if spec['holidays'][x] else '×') if v is None else '0',ha='center',va='center',fontsize=8)
+                ax.set_yticks(range(len(names)),[r1405_rtl(n) for n in names])
+            elif kind=='line':
+                ax.plot(range(len(names)),spec['values'],label=r1405_rtl(spec['series'][0]),color='#176b87')
+                ax.plot(range(len(names)),spec['values2'],label=r1405_rtl(spec['series'][1]),color='#d97706',linestyle='--')
+                step=max(1,len(names)//8)
+                ax.set_xticks(list(range(0,len(names),step)),[d[5:] for d in names[::step]],rotation=30)
+                ax.legend(prop=font,fontsize=9)
+                ax.yaxis.set_major_formatter(StrMethodFormatter('{x:,.0f}'))
+                ax.set_ylabel(r1405_rtl(spec['unit']),fontproperties=font)
+            else:
+                values = spec['values'][start:stop]
+                y = list(range(len(names)))
+                if kind=='grouped':
+                    ax.barh([v-.19 for v in y],values,height=.36,label=r1405_rtl(spec['series'][0]),color='#197e96')
+                    ax.barh([v+.19 for v in y],spec['values2'][start:stop],height=.36,label=r1405_rtl(spec['series'][1]),color='#e4a544')
+                    ax.legend(prop=font)
+                elif kind=='waterfall':
+                    running = sum(spec['values'][:start]); left=[]
+                    for v in values:
+                        left.append(running); running+=v
+                    ax.barh(y,values,left=left,color=['#178779' if v>=0 else '#c04b58' for v in values])
+                    ax.set_title(r1405_rtl(f'تغییر تجمعی تا این صفحه: {running:,.2f} میلیون ریال'),fontproperties=font,fontsize=10)
+                else:
+                    ax.barh(y,values,color=['#178779' if v>=0 else '#c04b58' for v in values])
+                ax.set_yticks(y,[r1405_rtl(n) for n in names]); ax.invert_yaxis()
+                ax.xaxis.set_major_formatter(StrMethodFormatter('{x:,.0f}'))
+                ax.set_xlabel(r1405_rtl(spec['unit']),fontproperties=font)
+                ax.axvline(0,color='#64748b',linewidth=.8)
+                ax.margins(x=.17)
+                if kind!='grouped':
+                    for i,v in enumerate(values):
+                        endpoint = left[i]+v if kind=='waterfall' else v
+                        ax.annotate(f'{v:,.2f}',(endpoint,i),xytext=(4 if v>=0 else -4,0),textcoords='offset points',
+                                    va='center',ha='left' if v>=0 else 'right',fontsize=9)
+            for tick in list(ax.get_xticklabels())+list(ax.get_yticklabels()):
+                tick.set_fontproperties(font); tick.set_fontsize(10)
+            fig.suptitle(r1405_rtl('۱۴۰۵۰۸۱۴ | '+spec['title']),fontproperties=font,fontsize=17,y=.97)
+            if spec.get('summary'):
+                ax.set_title(r1405_rtl(spec['summary']),fontproperties=font,fontsize=10)
+            fig.text(.5,.025,r1405_rtl(footer),ha='center',fontproperties=font,fontsize=9)
+            fig.subplots_adjust(left=.30,right=.94,bottom=.23,top=.85)
+            output=io.BytesIO(); fig.savefig(output,format='png',facecolor='white')
+            images.append(output.getvalue()); fig.clear()
+    return images
+
+
+def r1405_handle(api, chat_id, text, user, state):
+    """Called after the existing authentication/role refresh; never accepts user-supplied scope."""
+    active = state.get('state') == 'REPORTS_14050814'
+    if text != r1405_TITLE and not active:
+        return False
+    states = api['user_states']
+    selection = dict(state.get('report1405', {})) if active else {}
+    selection['chat_id'] = chat_id
+    manager = user['role']=='admin' or user.get('is_super_admin',False)
+    def send(message, markup=None):
+        api['send_message'](chat_id,message,markup or r1405_keyboard(),parse_mode=None)
+    if text in (r1405_BACK,'🔙 انصراف','🔙 خروج'):
+        states.update(chat_id,{'state':'LOGGED_IN','report1405':{}})
+        send('بازگشت به منوی اصلی',api['get_keyboard'](user['role'],user.get('is_super_admin',False)))
+        return True
+    if text in r1405_SOURCES:
+        selection['source']=r1405_SOURCES[text]
+    if text in r1405_PERIODS:
+        selection['period']=r1405_PERIODS[text]
+    if text=='🏢 انتخاب شعبه ۱۴۰۵۰۸۱۴':
+        if manager:
+            branches=api['get_all_branches']()
+            choices={f'🏢 {b[0]} | {b[1]}':b[0] for b in branches}
+            selection['choices']=choices
+            states.update(chat_id,{'state':'REPORTS_14050814','report1405':selection})
+            send('شعبه یا کل استان را انتخاب کنید.',{'keyboard':[[{'text':k}] for k in ['🏢 کل استان ۱۴۰۵۰۸۱۴']+list(choices)+[r1405_BACK]],'resize_keyboard':True})
+            return True
+        selection['branch_id']=user['branch_id']
+    if manager and text in selection.get('choices',{}):
+        selection['branch_id']=selection['choices'][text]
+        selection['scope_name']=text
+    if manager and text=='🏢 کل استان ۱۴۰۵۰۸۱۴':
+        selection['branch_id']=None; selection['scope_name']='کل استان'
+    if not manager:
+        selection['branch_id']=user['branch_id']; selection['scope_name']=user.get('branch_name','شعبه من')
+    states.update(chat_id,{'state':'REPORTS_14050814','report1405':selection})
+    label=text[2:] if text.startswith(('📝 ','🖼 ')) else ''
+    if label not in r1405_REPORTS:
+        send(f'مرکز گزارش‌های مستقل ۱۴۰۵۰۸۱۴\nمحدوده: {selection.get("scope_name","کل استان")}\n'
+             f'منبع: {"واقعی" if selection.get("source","actual")=="actual" else "ثبت معاونین"}\n'
+             f'دوره: {"ماه جاری" if selection.get("period")=="month" else selection.get("period","7")+" روز کاری"}\n'
+             '📝 گزارش متنی | 🖼 گزارش تصویری\nگزارش‌ها فقط خواندنی‌اند؛ ثبت‌ها و امتیازها تغییر نمی‌کنند.')
+        return True
+    send('در حال تهیه گزارش از اطلاعات موجود…')
+    try:
+        data=r1405_read_snapshot(api,user,selection)
+        report,spec=r1405_build_report(data,r1405_REPORTS[label])
+        send(report)
+        if text.startswith('🖼 '):
+            dates=data['current']; observed=sum(r['count'] for r in r1405_metrics(data)); expected=len(dates)*len(data['branches'])
+            footer=(f'{dates[0]} تا {dates[-1]} | {spec["scope_name"]} | منبع: {spec["source_name"]}'
+                    f' | پوشش {observed}/{expected}'+(' (ناقص)' if observed<expected else '')+
+                    f'\nتولید {data["today"]} {data["now"]:%H:%M} تهران | واحد: {spec["unit"]}\n'
+                    'جزئیات مبنا و محدودیت‌ها در گزارش متنی همراه تصویر آمده است.')
+            images=r1405_render(spec,footer)
+            for i,image in enumerate(images,1):
+                api['send_photo'](chat_id,image,caption=f'۱۴۰۵۰۸۱۴ | {label} | {i}/{len(images)}',reply_markup=r1405_keyboard())
+    except ValueError as exc:
+        send(str(exc))
+    except Exception:
+        api['logger'].exception('Read-only report 14050814 failed')
+        send('تهیه گزارش انجام نشد؛ هیچ داده‌ای تغییر نکرد. جزئیات خطا در لاگ ثبت شد؛ دوباره تلاش کنید.')
+    return True
+
+
 def get_management_reports_keyboard():
     labels = list(MANAGEMENT_REPORT_BUTTONS)
     rows = [[{"text": labels[i]}, {"text": labels[i + 1]}]
@@ -6445,6 +6987,7 @@ def send_maintenance_message(chat_id):
 def get_deputy_keyboard():
     return {
         "keyboard": [
+            [{"text": "۱۴۰۵۰۸۱۴"}],
             [{"text": "🤖 همیار وصول مطالبات"}],
             [{"text": "💰 ثبت وصولی روزانه"}, {"text": "📊 گزارش وصولی"}],
             [{"text": "📈 مقایسه عملکرد"}, {"text": "📋 مشاهده ثبت امروز"}],
@@ -6459,6 +7002,7 @@ def get_deputy_keyboard():
 def get_admin_keyboard():
     return {
         "keyboard": [
+            [{"text": "۱۴۰۵۰۸۱۴"}],
             [{"text": "👁 مشاهده وضعیت همیار"}],
             [{"text": "📊 گزارش امروز"}, {"text": "📈 گزارش ۱۰ روز اخیر"}],
             [{"text": "🏆 رتبه‌بندی شعب"}, {"text": "💹 آمار مفصل امروز"}],
@@ -6478,6 +7022,7 @@ def get_admin_keyboard():
 def get_super_admin_keyboard():
     return {
         "keyboard": [
+            [{"text": "۱۴۰۵۰۸۱۴"}],
             [{"text": "👁 مشاهده وضعیت همیار"}],
             [{"text": "👥 مدیریت کاربران"}, {"text": "📊 مدیریت گزارش‌ها"}],
             [{"text": "👥 مدیریت معاونین"}, {"text": "📋 مشاهده لاگ‌ها"}],
@@ -7373,6 +7918,10 @@ def handle_message(message):
         branch_name = user_data["branch_name"]
         user_db_id = user_data["db_id"]
         is_super_admin = user_data.get("is_super_admin", False)
+
+        # Independent read-only reporting; authorization above remains authoritative.
+        if r1405_handle(globals(), chat_id, text, user_data, user_state):
+            return
 
         # ===== State: انتخاب شعبه برای مشاهده همیار توسط مدیران =====
         if current_state == "WAITING_FOR_ASSISTANT_BRANCH":
