@@ -1,0 +1,9 @@
+<!doctype html><html lang="fa" dir="rtl"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>امکانات ربات</title>
+<style>*{box-sizing:border-box}body{margin:0;background:#faf5f3;color:#38282b;font:16px/1.8 system-ui,sans-serif}main{max-width:720px;margin:auto;padding:16px}header,article,form{background:#fff;border:1px solid #eedfdb;border-radius:18px;padding:16px;margin-bottom:12px}header{background:#71243c;color:white}h1{font-size:1.2rem;margin:0}article{white-space:pre-wrap;overflow-wrap:anywhere}img{max-width:100%}.row{display:flex;gap:8px;margin:8px 0}.row button{flex:1}button,input,textarea{font:inherit;width:100%;border:1px solid #d8c8cb;border-radius:12px;padding:8px;background:#fcf8f7}textarea{margin:6px 0}button:active{background:#f1dfe1}a{color:#821a3d}</style>
+<main><header><h1>امکانات ربات</h1>{{ s.user.full_name }} · {{ s.user.title }}</header>
+{% for m in s.messages %}<article>{{ m.text }}{% if m.file %}{% if m.image %}<img src="/mobile/files/{{ m.file }}" alt="نمودار گزارش">{% else %}<a href="/mobile/files/{{ m.file }}">دریافت فایل</a>{% endif %}{% endif %}</article>{% endfor %}
+<form method="post" action="/mobile/command" enctype="multipart/form-data" onsubmit="document.getElementById('waiting').hidden=false">
+<input type="hidden" name="nonce" value="{{ s.nonce }}">
+{% for row in s.menu.get('keyboard',[]) %}<div class="row">{% for button in row %}<button name="choice" value="{{ button.text }}">{{ button.text }}</button>{% endfor %}</div>{% endfor %}
+{% if s.state.state != 'LOGGED_IN' %}<label>پاسخ شما<textarea name="text" maxlength="4096"></textarea></label>{% if s.state.state in ('WAITING_FOR_ACTUAL_EXCEL_FILE','WAITING_FOR_RESTORE_FILE','WAITING_FOR_CAMPAIGN_MEDIA') %}<input type="file" name="attachment">{% endif %}<button>ارسال پاسخ</button>{% endif %}
+<p id="waiting" hidden role="status">درخواست در حال انجام است، لطفاً صبر کنید…</p></form></main></html>
