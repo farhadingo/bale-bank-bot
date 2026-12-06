@@ -7731,10 +7731,9 @@ def incoming_handle(chat_id, text, message, state):
 
 
 def incoming_message(snapshot, day, holiday, branch=None):
-    fa = str.maketrans("0123456789,.", "۰۱۲۳۴۵۶۷۸۹٬٫")
+    fa = str.maketrans("0123456789,", "۰۱۲۳۴۵۶۷۸۹٬")
     def millions(rials):
-        whole, part = divmod(rials, 1_000_000)
-        return (f"{whole:,}" + (f".{part:06d}".rstrip('0') if part else '')).translate(fa)
+        return f"{(rials + 500_000) // 1_000_000:,}".translate(fa)
     head = f"🔔 *ورودی‌های کلان مطالبات امروز*\n📅 {get_shamsi_date_formatted(day)} · 🕣 ۸:۳۰ صبح"
     head = head.translate(fa) + (" · روز تعطیل" if holiday else "")
     if not snapshot or snapshot[0] != day[:7]:
@@ -7748,7 +7747,7 @@ def incoming_message(snapshot, day, holiday, branch=None):
              + f"\n💰 *جمع مبلغ در معرض انتقال: {millions(sum(r['amount'] for r in cases))} میلیون ریال*"]
     for i, r in enumerate(cases, 1):
         lines.append(f"🏦 *{str(i).translate(fa)}. شعبه {escape_markdown(r['name'])}*\nمبلغ در معرض انتقال: *{millions(r['amount'])} میلیون ریال*\n"
-                     f"👤 {escape_markdown(r['customer'])} · {escape_markdown(r['facility'])}\n📄 شماره قرارداد: {escape_markdown(r['contract'])}\n📱 همراه مشتری: {escape_markdown(r['phone'] or 'ثبت نشده')}")
+                     f"👤 نام مشتری: {escape_markdown(r['customer'])}\n📋 نوع تسهیلات: {escape_markdown(r['facility'])}\n📄 شماره قرارداد: {escape_markdown(r['contract'])}\n📱 همراه مشتری: {escape_markdown(r['phone'] or 'ثبت نشده')}")
     return "\n\n".join(lines + ["🌱 سپاس از همراهی و پیگیری به‌موقع شما"])
 
 
