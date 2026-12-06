@@ -7022,6 +7022,7 @@ def get_admin_keyboard():
 def get_super_admin_keyboard():
     return {
         "keyboard": [
+            [{"text": "🔔 مدیریت ورودی‌های روزانه"}],
             [{"text": "۱۴۰۵۰۸۱۴"}],
             [{"text": "👁 مشاهده وضعیت همیار"}],
             [{"text": "👥 مدیریت کاربران"}, {"text": "📊 مدیریت گزارش‌ها"}],
@@ -7554,11 +7555,220 @@ def _load_legacy_integer_offset(raw):
 # ============================================================
 # Scheduler
 # ============================================================
+INCOMING_MENU = "🔔 مدیریت ورودی‌های روزانه"
+INCOMING_CONFIRM = "✅ تأیید و جایگزینی آمار"
+
+
+def incoming_rows(path, suffix):
+    if suffix == '.xls':
+        import xlrd
+        book = xlrd.open_workbook(path, on_demand=True)
+        try:
+            if book.nsheets != 1:
+                raise ValueError("فایل باید یک برگه گزارش داشته باشد.")
+            sheet = book.sheet_by_index(0)
+            for i in range(sheet.nrows):
+                yield sheet.row_values(i)
+        finally:
+            book.release_resources()
+    else:
+        with open(path, 'rb') as stream:
+            book = load_workbook(stream, read_only=True, data_only=True)
+            try:
+                if len(book.worksheets) != 1:
+                    raise ValueError("فایل باید یک برگه گزارش داشته باشد.")
+                yield from book.worksheets[0].values
+            finally:
+                book.close()
+
+
+def incoming_parse(rows, branches, current_month):
+    labels = ('کد شعبه', 'نام شعبه', 'نوع تسهیلات', 'نام مشتری', 'شماره قرارداد',
+              'مبلغ قسط پرداخت نشده', 'تاریخ انتقال به سررسید گذشته در صورت عدم پرداخت قسط', 'تلفن همراه')
+    keys = [_normalize_excel_header(x) for x in labels]
+    codes = {str(code): (bid, name) for bid, name, code in branches if code}
+    # Alternate identifiers in the supplied monthly report only (no changes to branches).
+    for alt, main in [('20701','22071'), ('20750','20250'), ('20727','20227'), ('20842','20442')]:
+        if main in codes and alt not in codes:
+            codes[alt] = codes[main]
+    indexes = month = None
+    cases, seen = [], set()
+    count = 0
+    for number, row in enumerate(rows, 1):
+        if not any(v is not None and str(v).strip() for v in row):
+            continue
+        if indexes is None:
+            headers = [_normalize_excel_header(x) for x in row]
+            if all(headers.count(k) == 1 for k in keys):
+                indexes = [headers.index(k) for k in keys]
+                continue
+            title = ''.join(headers)
+            match = re.search(r'ازتاریخ(\d{4}/\d{2})/01تاتاریخ(\d{4}/\d{2}/\d{2})', title)
+            if match:
+                month, end = match.groups()
+                if end[:7] != month or not validate_shamsi_date(end) or add_days_to_shamsi(end, 1).day != 1:
+                    raise ValueError("بازه عنوان فایل باید یک ماه شمسی کامل باشد.")
+            if number > 20:
+                raise ValueError("ستون‌های گزارش با نمونه مطابقت ندارد.")
+            continue
+        if month != current_month:
+            raise ValueError("عنوان فایل باید بازه کامل ماه جاری را مشخص کند.")
+        code, source_name, facility, customer, contract, raw, date, phone = (row[i] for i in indexes)
+        branch = codes.get(_normalize_excel_code(code))
+        date = str(date).strip().translate(DIGIT_MAP)
+        amount = _normalize_excel_code(raw)
+        if not branch or not source_name or not validate_shamsi_date(date) or date[:7] != month or amount is None:
+            raise ValueError(f"ردیف {number}: کد شعبه، تاریخ انتقال یا مبلغ صحیح ریالی معتبر نیست.")
+        count += 1
+        if int(amount) <= 600_000_000:
+            continue
+        contract = str(int(contract)) if isinstance(contract, float) and contract.is_integer() else str(contract or '').strip()
+        if not contract or not str(customer or '').strip() or not str(facility or '').strip():
+            raise ValueError(f"ردیف {number}: مشخصات پرونده ناقص است.")
+        key = (branch[0], contract, date)
+        if key in seen:
+            raise ValueError(f"ردیف {number}: شماره قرارداد در همین شعبه و تاریخ تکراری است.")
+        seen.add(key)
+        phone = _normalize_excel_code(phone) or ''
+        if len(phone) == 10 and phone.startswith('9'):
+            phone = '0' + phone
+        cases.append(dict(branch=branch[0], name=branch[1], facility=str(facility).strip(),
+                          customer=str(customer).strip(), contract=contract, amount=int(amount),
+                          date=date, phone=phone))
+    if indexes is None or not count:
+        raise ValueError("ستون‌ها یا ردیف‌های آمار ماه جاری یافت نشد.")
+    return dict(month=month, cases=cases, count=count)
+
+
+def incoming_snapshot(draft=None, metadata=False):
+    conn = get_db_connection()
+    try:
+        with conn, conn.cursor() as cur:
+            if draft is None:
+                cur.execute("SELECT month_key, revision::text, " +
+                            ("jsonb_array_length(cases)" if metadata else "cases") +
+                            " FROM public.daily_incoming_snapshot WHERE singleton")
+                return cur.fetchone()
+            args = (draft['month'], str(uuid.uuid4()), json.dumps(draft['cases'], ensure_ascii=False))
+            if draft['base'] is None:
+                cur.execute("""INSERT INTO public.daily_incoming_snapshot(month_key,revision,cases)
+                               VALUES (%s,%s,%s) ON CONFLICT DO NOTHING""", args)
+            else:
+                cur.execute("""UPDATE public.daily_incoming_snapshot SET month_key=%s, revision=%s,
+                               cases=%s, uploaded_at=now() WHERE singleton AND revision=%s""", args+(draft['base'],))
+            return cur.rowcount == 1
+    finally:
+        return_db_connection(conn)
+
+
+def incoming_handle(chat_id, text, message, state):
+    phase = state.get('state', '')
+    if text != INCOMING_MENU and not phase.startswith('INCOMING_'):
+        return False
+    def reset():
+        user_states.update(chat_id, {'state':'LOGGED_IN', 'incoming_draft':None})
+    try:
+        if text == "🔙 انصراف":
+            reset()
+            send_message(chat_id, "عملیات لغو شد.", get_super_admin_keyboard())
+        elif text == INCOMING_MENU:
+            active = incoming_snapshot(metadata=True)
+            status = f"ماه {active[0]} | {active[2]} پرونده کلان" if active else "هنوز آماری ثبت نشده است."
+            user_states.update(chat_id, {'state':'INCOMING_FILE','incoming_draft':None})
+            send_message(chat_id, f"{INCOMING_MENU}\nآمار فعال: {status}\n📎 فایل ماه جاری (.xls یا .xlsx) را بفرستید. تا تأیید شما چیزی جایگزین نمی‌شود.", get_cancel_keyboard())
+        elif phase == 'INCOMING_FILE':
+            doc = message.get('document') or {}
+            suffix = os.path.splitext(doc.get('file_name') or '')[1].lower()
+            if suffix not in ('.xls','.xlsx') or not doc.get('file_id'):
+                raise ValueError("فایل Excel اصلی را به صورت سند ارسال کنید.")
+            base = incoming_snapshot(metadata=True)
+            ok, msg, path, _ = download_bale_excel_to_temp(doc['file_id'])
+            try:
+                if not ok:
+                    raise ValueError(msg)
+                rows = incoming_rows(path, suffix)
+                try:
+                    draft = incoming_parse(rows, get_branches_with_official_codes(), get_shamsi_date()[:7])
+                finally:
+                    rows.close()
+            finally:
+                if path:
+                    os.unlink(path)
+            draft['base'] = base[1] if base else None
+            cases = draft['cases']
+            user_states.update(chat_id, {'state':'INCOMING_CONFIRM','incoming_draft':draft})
+            kb = {'keyboard':[[{'text':INCOMING_CONFIRM}],[{'text':'🔙 انصراف'}]], 'resize_keyboard':True}
+            send_message(chat_id, f"🔎 پیش‌نمایش ماه {draft['month']}\nردیف بررسی‌شده: {draft['count']:,}\nپرونده بالای ۶۰۰ میلیون ریال: {len(cases):,}\nشعب دارای پرونده کلان: {len({r['branch'] for r in cases})}\nبا تأیید، فقط آمار فعال زنگ وصول جایگزین می‌شود.", kb)
+        elif text == INCOMING_CONFIRM:
+            draft = state.get('incoming_draft')
+            if not draft or draft['month'] != get_shamsi_date()[:7]:
+                reset()
+                raise ValueError("پیش‌نمایش معتبر نیست؛ فایل ماه جاری را دوباره بارگذاری کنید.")
+            saved = incoming_snapshot(draft)
+            reset()
+            send_message(chat_id, "✅ آمار زنگ وصول فعال شد." if saved else "⚠️ نسخه فعال تغییر کرده است؛ فایل را دوباره بررسی کنید.", get_super_admin_keyboard())
+        else:
+            send_message(chat_id, "لطفاً تأیید یا انصراف را انتخاب کنید.")
+    except ValueError as exc:
+        # Only expose our validation messages, never parser diagnostics or cell data.
+        reason = str(exc)
+        send_message(chat_id, "❌ " + (reason if re.match(r'^[آ-ی]', reason) else "خواندن فایل انجام نشد.") + "\nآمار فعال تغییر نکرد.")
+    except Exception as exc:
+        logger.error("Incoming upload failed: %s", type(exc).__name__)
+        send_message(chat_id, "❌ عملیات کامل نشد. فایل، نصب وابستگی‌ها و جدول زنگ وصول را بررسی کنید.")
+    return True
+
+
+def incoming_message(snapshot, day, holiday, branch=None):
+    fa = str.maketrans("0123456789,.", "۰۱۲۳۴۵۶۷۸۹٬٫")
+    def millions(rials):
+        whole, part = divmod(rials, 1_000_000)
+        return (f"{whole:,}" + (f".{part:06d}".rstrip('0') if part else '')).translate(fa)
+    head = f"🔔 زنگ وصول | ورودی‌های کلان مطالبات امروز\n📅 {get_shamsi_date_formatted(day)} · 🕣 ۸:۳۰ صبح"
+    head = head.translate(fa) + (" · روز تعطیل" if holiday else "")
+    if not snapshot or snapshot[0] != day[:7]:
+        return head + "\n\n⚠️ آمار ورودی‌های شعب به‌روز نیست؛ فایل تأییدشده ماه جاری در دسترس نیست."
+    cases = sorted((r for r in snapshot[2] if r['date']==day and (branch is None or r['branch']==branch)),
+                   key=lambda r: -r['amount'])
+    if not cases:
+        return head + "\n\n✅ طبق فایل ماه جاری، امروز ورودی کلان مطالباتی بالای ۶۰۰ میلیون ریال وجود ندارد."
+    lines = [head, "همکاران گرامی، صبح‌تان بخیر 🌤️\n" +
+             f"امروز {len(cases)} پرونده در {len({r['branch'] for r in cases})} شعبه نیاز به پیگیری ویژه دارد.".translate(fa)
+             + f"\n💰 جمع مبلغ در معرض انتقال: {millions(sum(r['amount'] for r in cases))} میلیون ریال"]
+    for i, r in enumerate(cases, 1):
+        lines.append(f"🏦 {str(i).translate(fa)}. شعبه {r['name']}\nمبلغ در معرض انتقال: {millions(r['amount'])} میلیون ریال\n"
+                     f"👤 {r['customer']} · {r['facility']}\n📄 شماره قرارداد: {r['contract']}\n📱 همراه مشتری: {r['phone'] or 'ثبت نشده'}")
+    return "\n\n".join(lines + ["🌱 سپاس از همراهی و پیگیری به‌موقع شما"])
+
+
+def send_incoming_morning():
+    day = get_shamsi_date()
+    holiday = get_iran_time().weekday()==4 or is_holiday(day)
+    snapshot = incoming_snapshot()
+    conn = get_db_connection()
+    try:
+        with conn, conn.cursor() as cur:
+            cur.execute("""SELECT telegram_id FROM users WHERE is_active AND telegram_id > 0
+                           AND (is_super_admin OR (role='deputy' AND branch_id IS NOT NULL))""")
+            chats = cur.fetchall()
+    finally:
+        return_db_connection(conn)
+    for (chat,) in chats:
+        user = find_user_by_telegram_id(chat)
+        if not user or not (user[7] or (user[3]=='deputy' and user[5] is not None)):
+            continue
+        msg = incoming_message(snapshot, day, holiday, None if user[7] else user[5])
+        if not send_message(chat, msg, parse_mode=None):
+            logger.warning("Incoming morning delivery unsuccessful for user id=%s", user[0])
+
+
 def start_scheduler():
     global _scheduler
     scheduler = BackgroundScheduler(timezone='Asia/Tehran', job_defaults={
         'coalesce': True, 'max_instances': 1, 'misfire_grace_time': 300
     })
+    scheduler.add_job(send_incoming_morning, CronTrigger(hour=8, minute=30, timezone=IRAN_TZ),
+                      id='daily_incoming_morning', replace_existing=True)
     scheduler.add_job(
         check_and_send_reminders,
         CronTrigger(hour=15, minute=0),
@@ -7705,7 +7915,7 @@ def handle_message(message):
                 return
             elif not ((current_state == "WAITING_FOR_RESTORE_FILE" and message.get('document'))
                       or (current_state == "WAITING_FOR_CAMPAIGN_MEDIA" and (message.get('document') or message.get('photo')))
-                      or (current_state == "WAITING_FOR_ACTUAL_EXCEL_FILE" and message.get('document'))):
+                      or (current_state in ("WAITING_FOR_ACTUAL_EXCEL_FILE", "INCOMING_FILE") and message.get('document'))):
                 return
 
         if not get_bot_status() and not is_super_admin_user(chat_id):
@@ -7919,6 +8129,8 @@ def handle_message(message):
         user_db_id = user_data["db_id"]
         is_super_admin = user_data.get("is_super_admin", False)
 
+        if chat_type == 'private' and is_super_admin and incoming_handle(chat_id, text, message, user_state):
+            return
         # Independent read-only reporting; authorization above remains authoritative.
         if r1405_handle(globals(), chat_id, text, user_data, user_state):
             return
