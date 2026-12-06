@@ -7557,6 +7557,8 @@ def _load_legacy_integer_offset(raw):
 # ============================================================
 INCOMING_MENU = "🔔 مدیریت ورودی‌های روزانه"
 INCOMING_CONFIRM = "✅ تأیید و جایگزینی آمار"
+INCOMING_TEST = "🧪 تست امروز"
+INCOMING_MIN_RIAL = 1_000_000_000
 
 
 def incoming_rows(path, suffix):
@@ -7620,7 +7622,7 @@ def incoming_parse(rows, branches, current_month):
         if not branch or not source_name or not validate_shamsi_date(date) or date[:7] != month or amount is None:
             raise ValueError(f"ردیف {number}: کد شعبه، تاریخ انتقال یا مبلغ صحیح ریالی معتبر نیست.")
         count += 1
-        if int(amount) <= 600_000_000:
+        if int(amount) < INCOMING_MIN_RIAL:
             continue
         contract = str(int(contract)) if isinstance(contract, float) and contract.is_integer() else str(contract or '').strip()
         if not contract or not str(customer or '').strip() or not str(facility or '').strip():
@@ -7645,9 +7647,13 @@ def incoming_snapshot(draft=None, metadata=False):
     try:
         with conn, conn.cursor() as cur:
             if draft is None:
-                cur.execute("SELECT month_key, revision::text, " +
-                            ("jsonb_array_length(cases)" if metadata else "cases") +
-                            " FROM public.daily_incoming_snapshot WHERE singleton")
+                if metadata:
+                    cur.execute("""SELECT month_key, revision::text,
+                                (SELECT count(*) FROM jsonb_array_elements(cases) AS e(item)
+                                 WHERE (item->>'amount')::numeric >= %s)
+                                FROM public.daily_incoming_snapshot WHERE singleton""", (INCOMING_MIN_RIAL,))
+                else:
+                    cur.execute("SELECT month_key, revision::text, cases FROM public.daily_incoming_snapshot WHERE singleton")
                 return cur.fetchone()
             args = (draft['month'], str(uuid.uuid4()), json.dumps(draft['cases'], ensure_ascii=False))
             if draft['base'] is None:
@@ -7675,7 +7681,12 @@ def incoming_handle(chat_id, text, message, state):
             active = incoming_snapshot(metadata=True)
             status = f"ماه {active[0]} | {active[2]} پرونده کلان" if active else "هنوز آماری ثبت نشده است."
             user_states.update(chat_id, {'state':'INCOMING_FILE','incoming_draft':None})
-            send_message(chat_id, f"{INCOMING_MENU}\nآمار فعال: {status}\n📎 فایل ماه جاری (.xls یا .xlsx) را بفرستید. تا تأیید شما چیزی جایگزین نمی‌شود.", get_cancel_keyboard())
+            kb = {'keyboard':[[{'text':INCOMING_TEST}],[{'text':'🔙 انصراف'}]], 'resize_keyboard':True}
+            send_message(chat_id, f"{INCOMING_MENU}\nآمار فعال: {status}\n📎 فایل ماه جاری (.xls یا .xlsx) را بفرستید یا «تست امروز» را برای مشاهده گزارش فعلی انتخاب کنید.", kb)
+        elif phase == 'INCOMING_FILE' and text == INCOMING_TEST:
+            day = get_shamsi_date()
+            report = incoming_message(incoming_snapshot(), day, get_iran_time().weekday()==4 or is_holiday(day))
+            send_message(chat_id, "🧪 پیش‌نمایش خصوصی گزارش صبحگاهی\n\n" + report, parse_mode="Markdown")
         elif phase == 'INCOMING_FILE':
             doc = message.get('document') or {}
             suffix = os.path.splitext(doc.get('file_name') or '')[1].lower()
@@ -7698,7 +7709,7 @@ def incoming_handle(chat_id, text, message, state):
             cases = draft['cases']
             user_states.update(chat_id, {'state':'INCOMING_CONFIRM','incoming_draft':draft})
             kb = {'keyboard':[[{'text':INCOMING_CONFIRM}],[{'text':'🔙 انصراف'}]], 'resize_keyboard':True}
-            send_message(chat_id, f"🔎 پیش‌نمایش ماه {draft['month']}\nردیف بررسی‌شده: {draft['count']:,}\nپرونده بالای ۶۰۰ میلیون ریال: {len(cases):,}\nشعب دارای پرونده کلان: {len({r['branch'] for r in cases})}\nبا تأیید، فقط آمار فعال زنگ وصول جایگزین می‌شود.", kb)
+            send_message(chat_id, f"🔎 پیش‌نمایش ماه {draft['month']}\nردیف بررسی‌شده: {draft['count']:,}\nپرونده با مبلغ ۱٬۰۰۰ میلیون ریال و بیشتر: {len(cases):,}\nشعب دارای پرونده کلان: {len({r['branch'] for r in cases})}\nبا تأیید، فقط آمار فعال زنگ وصول جایگزین می‌شود.", kb)
         elif text == INCOMING_CONFIRM:
             draft = state.get('incoming_draft')
             if not draft or draft['month'] != get_shamsi_date()[:7]:
@@ -7728,10 +7739,10 @@ def incoming_message(snapshot, day, holiday, branch=None):
     head = head.translate(fa) + (" · روز تعطیل" if holiday else "")
     if not snapshot or snapshot[0] != day[:7]:
         return head + "\n\n⚠️ آمار ورودی‌های شعب به‌روز نیست؛ فایل تأییدشده ماه جاری در دسترس نیست."
-    cases = sorted((r for r in snapshot[2] if r['date']==day and (branch is None or r['branch']==branch)),
+    cases = sorted((r for r in snapshot[2] if r['amount'] >= INCOMING_MIN_RIAL and r['date']==day and (branch is None or r['branch']==branch)),
                    key=lambda r: -r['amount'])
     if not cases:
-        return head + "\n\n✅ طبق فایل ماه جاری، امروز ورودی کلان مطالباتی بالای ۶۰۰ میلیون ریال وجود ندارد."
+        return head + "\n\n✅ طبق فایل ماه جاری، امروز ورودی کلان مطالباتی با مبلغ ۱٬۰۰۰ میلیون ریال و بیشتر وجود ندارد."
     lines = [head, "همکاران گرامی، صبح‌تان بخیر 🌤️\n" +
              f"امروز *{len(cases)} پرونده در {len({r['branch'] for r in cases})} شعبه* نیاز به پیگیری ویژه دارد.".translate(fa)
              + f"\n💰 *جمع مبلغ در معرض انتقال: {millions(sum(r['amount'] for r in cases))} میلیون ریال*"]
