@@ -7022,6 +7022,7 @@ def get_admin_keyboard():
 def get_super_admin_keyboard():
     return {
         "keyboard": [
+            [{"text": "👥 حضور در گروه"}],
             [{"text": "🔔 مدیریت ورودی‌های روزانه"}],
             [{"text": "۱۴۰۵۰۸۱۴"}],
             [{"text": "👁 مشاهده وضعیت همیار"}],
@@ -7097,9 +7098,81 @@ def send_reminder_to_admin(chat_id, unreported_list):
         msg += f"🏢 {branch[1]} (معاون: {branch[2] or 'نامشخص'})\n"
     send_message(chat_id, msg)
 
+GROUP_MENU = "👥 حضور در گروه"
+GROUP_REPORT_CONTROLS = {
+    'all': "ارسال همه گزارش‌ها",
+    'incoming': "ورودی‌های فردا (۸:۳۰)",
+    'unreported': "شعب ثبت‌نکرده (۱۸:۳۰)",
+    'end_of_day': "گزارش پایان روز (۲۰:۰۰)",
+}
+
+
+def group_report_settings():
+    conn = get_db_connection()
+    try:
+        with conn, conn.cursor() as cur:
+            keys = {kind: 'group_reports_' + kind for kind in GROUP_REPORT_CONTROLS}
+            cur.execute("SELECT key, value FROM feature_settings WHERE key = ANY(%s)", (list(keys.values()),))
+            saved = dict(cur.fetchall())
+            return {kind: saved.get(key, 'active') == 'active' for kind, key in keys.items()}
+    finally:
+        return_db_connection(conn)
+
+
+def handle_group_reports_menu(chat_id, text, state):
+    if text != GROUP_MENU and state.get('state') != 'GROUP_REPORT_SETTINGS':
+        return False
+    if text == "🔙 بازگشت" or text == "🔙 انصراف":
+        user_states.update(chat_id, {'state': 'LOGGED_IN'})
+        send_message(chat_id, "به منوی اصلی بازگشتید.", get_super_admin_keyboard())
+        return True
+    actions = {f'{verb} {label}': (kind, value)
+               for kind, label in GROUP_REPORT_CONTROLS.items()
+               for verb, value in [('خاموش کردن', 'inactive'), ('روشن کردن', 'active')]}
+    try:
+        if text in actions:
+            kind, value = actions[text]
+            if not set_feature_setting('group_reports_' + kind, value):
+                send_message(chat_id, "⚠️ ذخیره تنظیمات انجام نشد.")
+                return True
+        settings = group_report_settings()
+        status = ["👥 حضور در گروه", "📍 کارگروه تخصصی وصول مطالبات", ""]
+        keyboard = []
+        for kind, label in GROUP_REPORT_CONTROLS.items():
+            on = settings[kind]
+            effective = on and (kind == 'all' or settings['all'])
+            indicator = '🟢 روشن' if effective else ('⏸ متوقف با کلید کلی' if on else '🔴 خاموش')
+            status.append(f"{label}: {indicator}")
+            keyboard.append([{'text': ('خاموش کردن ' if on else 'روشن کردن ') + label}])
+        if not os.getenv('REPORTS_GROUP_CHAT_ID', '').strip():
+            status.append("\n⚠️ شناسه گروه در Render تنظیم نشده است.")
+        elif os.getenv('REPORTS_GROUP_ALLOW_CUSTOMER_DETAILS', '') != 'true':
+            status.append("\n⚠️ ارسال گزارش کامل صبحگاهی در Render مجاز نشده است.")
+        keyboard.append([{'text': '🔙 بازگشت'}])
+        user_states.update(chat_id, {'state': 'GROUP_REPORT_SETTINGS'})
+        send_message(chat_id, '\n'.join(status), {'keyboard': keyboard, 'resize_keyboard': True}, parse_mode=None)
+    except Exception as exc:
+        logger.warning("Group report settings unavailable (%s)", type(exc).__name__)
+        send_message(chat_id, "⚠️ وضعیت تنظیمات گروه فعلاً قابل بررسی نیست.")
+    return True
+
+
+def group_report_holiday(day):
+    # Unlike the legacy holiday helper, do not assume a working day on a DB error.
+    if _shamsi_date_obj(day).togregorian().weekday() == 4:
+        return True
+    conn = get_db_connection()
+    try:
+        with conn, conn.cursor() as cur:
+            cur.execute("SELECT EXISTS (SELECT 1 FROM holidays WHERE shamsi_date = %s)", (day,))
+            return cur.fetchone()[0]
+    finally:
+        return_db_connection(conn)
+
+
 def send_scheduled_report_to_group(report_kind, text, parse_mode):
     """Do not route any other reports or interactive replies to the group."""
-    if report_kind not in ('incoming', 'end_of_day'):
+    if report_kind not in ('incoming', 'unreported', 'end_of_day'):
         return
     raw_id = os.getenv('REPORTS_GROUP_CHAT_ID', '').strip()
     if not re.fullmatch(r'-?[1-9][0-9]{0,18}', raw_id):
@@ -7107,6 +7180,9 @@ def send_scheduled_report_to_group(report_kind, text, parse_mode):
     if report_kind == 'incoming' and os.getenv('REPORTS_GROUP_ALLOW_CUSTOMER_DETAILS', '') != 'true':
         return
     try:
+        settings = group_report_settings()
+        if not (settings['all'] and settings[report_kind]) or not get_bot_status():
+            return
         chat_id = int(raw_id)
         response = get_http_session().get(f"{BASE_URL}/getChat", params={'chat_id': chat_id}, timeout=15)
         payload = response.json()
@@ -7142,19 +7218,23 @@ def send_daily_report_to_admins():
             send_message(admin_id, msg)
 
 
-def format_end_of_day_report(analysis, shamsi_today):
-    msg = f"📊 **گزارش پایان روز** - {get_shamsi_date_formatted(shamsi_today)}\n"
+def format_end_of_day_report(analysis, shamsi_today, *, for_group=False):
+    bold = '*' if for_group else '**'
+    msg = f"📊 {bold}گزارش پایان روز{bold} - {get_shamsi_date_formatted(shamsi_today)}\n"
     msg += f"━━━━━━━━━━━━━━━━━━\n"
     msg += f"💰 کل وصول استان: {analysis['today_total']//1_000_000:,.0f} میلیون ریال\n"
     msg += f"🏢 تعداد شعب ثبت‌کننده: {analysis['branches_count']}\n"
     msg += f"👤 سهم معاونین: {analysis['deputy_total']//1_000_000:,.0f} میلیون ریال\n"
     msg += f"👥 سهم همکاران: {analysis['others_total']//1_000_000:,.0f} میلیون ریال\n\n"
     if analysis['branch_data']:
-        msg += "🏆 **۵ شعبه برتر امروز**\n"
+        msg += f"🏆 {bold}۵ شعبه برتر امروز{bold}\n"
         for i, (name, amount) in enumerate(analysis['branch_data'][:5], 1):
+            if for_group:
+                name = escape_markdown(name)
             msg += f"{i}. {name}: {amount//1_000_000:,.0f} میلیون ریال\n"
-    msg += "\n📈 **تحلیل مدیریتی**\n"
-    msg += generate_management_analysis(analysis)
+    msg += f"\n📈 {bold}تحلیل مدیریتی{bold}\n"
+    detail = generate_management_analysis(analysis)
+    msg += escape_markdown(detail) if for_group else detail
     return msg
 
 
@@ -7162,11 +7242,40 @@ def send_end_of_day_to_group():
     if not os.getenv('REPORTS_GROUP_CHAT_ID', '').strip() or not get_bot_status():
         return
     day = get_shamsi_date()
+    if group_report_holiday(day):
+        return
     analysis = get_today_performance_analysis()
     if not analysis:
         logger.warning("Group end-of-day report skipped: analysis unavailable")
         return
-    send_scheduled_report_to_group('end_of_day', format_end_of_day_report(analysis, day), 'Markdown')
+    send_scheduled_report_to_group('end_of_day', format_end_of_day_report(analysis, day, for_group=True), 'Markdown')
+
+
+def send_unreported_to_group():
+    if not os.getenv('REPORTS_GROUP_CHAT_ID', '').strip() or not get_bot_status():
+        return
+    day = get_shamsi_date()
+    if group_report_holiday(day):
+        return
+    conn = get_db_connection()
+    try:
+        with conn, conn.cursor() as cur:
+            cur.execute("""SELECT b.name FROM branches b WHERE NOT EXISTS (
+                           SELECT 1 FROM collections c WHERE c.branch_id=b.id AND c.shamsi_date=%s)
+                           ORDER BY b.name, b.id""", (day,))
+            names = [name for (name,) in cur.fetchall()]
+    finally:
+        return_db_connection(conn)
+    fa = str.maketrans('0123456789', '۰۱۲۳۴۵۶۷۸۹')
+    date_label = get_shamsi_date_formatted(day).translate(fa)
+    head = f"⏰ *شعب ثبت‌نکردهٔ وصولی امروز*\n📅 {date_label} · ساعت ۱۸:۳۰\n\n"
+    if names:
+        count = str(len(names)).translate(fa)
+        rows = '\n'.join(f"🏦 {str(i).translate(fa)}. {escape_markdown(name)}" for i, name in enumerate(names, 1))
+        msg = head + f"تا این ساعت، وصولی امروز در *{count} شعبه* ثبت نشده است:\n\n{rows}\n\n📌 همکاران این شعب، لطفاً وصولی امروز را در ربات ثبت کنند."
+    else:
+        msg = head + "✅ همهٔ شعب تا این ساعت وصولی امروز را ثبت کرده‌اند."
+    send_scheduled_report_to_group('unreported', msg, 'Markdown')
 
 def check_and_send_reminders():
     if not get_bot_status() or not get_auto_reminder_status():
@@ -7772,20 +7881,30 @@ def incoming_handle(chat_id, text, message, state):
     return True
 
 
-def incoming_message(snapshot, day, holiday, branch=None):
+def incoming_message(snapshot, day, holiday, branch=None, report_day=None):
     fa = str.maketrans("0123456789,", "۰۱۲۳۴۵۶۷۸۹٬")
     def millions(rials):
         return f"{(rials + 500_000) // 1_000_000:,}".translate(fa)
-    head = f"🔔 *ورودی‌های کلان مطالبات امروز*\n📅 {get_shamsi_date_formatted(day)} · 🕣 ۸:۳۰ صبح"
+    target = "فردا" if report_day else "امروز"
+    if report_day:
+        head = (f"🔔 *ورودی‌های کلان مطالبات فردا*\n📅 تاریخ گزارش: {get_shamsi_date_formatted(report_day)} · 🕣 ۸:۳۰ صبح\n"
+                f"🎯 تاریخ انتقال در صورت عدم پرداخت: *{get_shamsi_date_formatted(day)}*")
+    else:
+        head = f"🔔 *ورودی‌های کلان مطالبات امروز*\n📅 {get_shamsi_date_formatted(day)} · 🕣 ۸:۳۰ صبح"
     head = head.translate(fa) + (" · روز تعطیل" if holiday else "")
     if not snapshot or snapshot[0] != day[:7]:
+        if report_day:
+            return head + "\n\n⚠️ آمار ورودی‌های فردا به‌روز نیست؛ فایل تأییدشدهٔ ماهِ تاریخ انتقال در دسترس نیست."
         return head + "\n\n⚠️ آمار ورودی‌های شعب به‌روز نیست؛ فایل تأییدشده ماه جاری در دسترس نیست."
     cases = sorted((r for r in snapshot[2] if r['amount'] >= INCOMING_MIN_RIAL and r['date']==day and (branch is None or r['branch']==branch)),
                    key=lambda r: -r['amount'])
     if not cases:
+        if report_day:
+            return head + f"\n\n✅ طبق فایل تأییدشده، برای {target} ورودی کلان مطالباتی با مبلغ ۱٬۰۰۰ میلیون ریال و بیشتر وجود ندارد."
         return head + "\n\n✅ طبق فایل ماه جاری، امروز ورودی کلان مطالباتی با مبلغ ۱٬۰۰۰ میلیون ریال و بیشتر وجود ندارد."
+    opening = 'برای فردا،' if report_day else 'امروز'
     lines = [head, "همکاران گرامی، صبح‌تان بخیر 🌤️\n" +
-             f"امروز *{len(cases)} پرونده در {len({r['branch'] for r in cases})} شعبه* نیاز به پیگیری ویژه دارد.".translate(fa)
+             f"{opening} *{len(cases)} پرونده در {len({r['branch'] for r in cases})} شعبه* نیاز به پیگیری ویژه دارد.".translate(fa)
              + f"\n💰 *جمع مبلغ در معرض انتقال: {millions(sum(r['amount'] for r in cases))} میلیون ریال*"]
     for i, r in enumerate(cases, 1):
         lines.append(f"🏦 *{str(i).translate(fa)}. شعبه {escape_markdown(r['name'])}*\nمبلغ در معرض انتقال: *{millions(r['amount'])} میلیون ریال*\n"
@@ -7793,12 +7912,21 @@ def incoming_message(snapshot, day, holiday, branch=None):
     return "\n\n".join(lines + ["🌱 سپاس از همراهی و پیگیری به‌موقع شما"])
 
 
+def send_tomorrow_incoming_to_group():
+    if not os.getenv('REPORTS_GROUP_CHAT_ID', '').strip() or not get_bot_status():
+        return
+    today = get_shamsi_date()
+    tomorrow = _shamsi_string(add_days_to_shamsi(today, 1))
+    # Holidays are a display label only, never a reason to suppress this report.
+    tomorrow_is_holiday = _shamsi_date_obj(tomorrow).togregorian().weekday() == 4 or is_holiday(tomorrow)
+    msg = incoming_message(incoming_snapshot(), tomorrow, tomorrow_is_holiday, report_day=today)
+    send_scheduled_report_to_group('incoming', msg, 'Markdown')
+
+
 def send_incoming_morning():
     day = get_shamsi_date()
     holiday = get_iran_time().weekday()==4 or is_holiday(day)
     snapshot = incoming_snapshot()
-    if get_bot_status():
-        send_scheduled_report_to_group('incoming', incoming_message(snapshot, day, holiday), 'Markdown')
     conn = get_db_connection()
     try:
         with conn, conn.cursor() as cur:
@@ -7823,6 +7951,10 @@ def start_scheduler():
     })
     scheduler.add_job(send_incoming_morning, CronTrigger(hour=8, minute=30, timezone=IRAN_TZ),
                       id='daily_incoming_morning', replace_existing=True)
+    scheduler.add_job(send_tomorrow_incoming_to_group, CronTrigger(hour=8, minute=30, timezone=IRAN_TZ),
+                      id='group_tomorrow_incoming', replace_existing=True)
+    scheduler.add_job(send_unreported_to_group, CronTrigger(hour=18, minute=30, timezone=IRAN_TZ),
+                      id='group_unreported', replace_existing=True)
     scheduler.add_job(send_end_of_day_to_group, CronTrigger(hour=20, minute=0, timezone=IRAN_TZ),
                       id='group_end_of_day', replace_existing=True)
     scheduler.add_job(
@@ -8181,8 +8313,9 @@ def handle_message(message):
         user_db_id = user_data["db_id"]
         is_super_admin = user_data.get("is_super_admin", False)
 
-        if chat_type == 'private' and is_super_admin and incoming_handle(chat_id, text, message, user_state):
-            return
+        if chat_type == 'private' and is_super_admin:
+            if handle_group_reports_menu(chat_id, text, user_state) or incoming_handle(chat_id, text, message, user_state):
+                return
         # Independent read-only reporting; authorization above remains authoritative.
         if r1405_handle(globals(), chat_id, text, user_data, user_state):
             return
