@@ -7724,7 +7724,7 @@ def incoming_message(snapshot, day, holiday, branch=None):
     def millions(rials):
         whole, part = divmod(rials, 1_000_000)
         return (f"{whole:,}" + (f".{part:06d}".rstrip('0') if part else '')).translate(fa)
-    head = f"🔔 زنگ وصول | ورودی‌های کلان مطالبات امروز\n📅 {get_shamsi_date_formatted(day)} · 🕣 ۸:۳۰ صبح"
+    head = f"🔔 *ورودی‌های کلان مطالبات امروز*\n📅 {get_shamsi_date_formatted(day)} · 🕣 ۸:۳۰ صبح"
     head = head.translate(fa) + (" · روز تعطیل" if holiday else "")
     if not snapshot or snapshot[0] != day[:7]:
         return head + "\n\n⚠️ آمار ورودی‌های شعب به‌روز نیست؛ فایل تأییدشده ماه جاری در دسترس نیست."
@@ -7733,11 +7733,11 @@ def incoming_message(snapshot, day, holiday, branch=None):
     if not cases:
         return head + "\n\n✅ طبق فایل ماه جاری، امروز ورودی کلان مطالباتی بالای ۶۰۰ میلیون ریال وجود ندارد."
     lines = [head, "همکاران گرامی، صبح‌تان بخیر 🌤️\n" +
-             f"امروز {len(cases)} پرونده در {len({r['branch'] for r in cases})} شعبه نیاز به پیگیری ویژه دارد.".translate(fa)
-             + f"\n💰 جمع مبلغ در معرض انتقال: {millions(sum(r['amount'] for r in cases))} میلیون ریال"]
+             f"امروز *{len(cases)} پرونده در {len({r['branch'] for r in cases})} شعبه* نیاز به پیگیری ویژه دارد.".translate(fa)
+             + f"\n💰 *جمع مبلغ در معرض انتقال: {millions(sum(r['amount'] for r in cases))} میلیون ریال*"]
     for i, r in enumerate(cases, 1):
-        lines.append(f"🏦 {str(i).translate(fa)}. شعبه {r['name']}\nمبلغ در معرض انتقال: {millions(r['amount'])} میلیون ریال\n"
-                     f"👤 {r['customer']} · {r['facility']}\n📄 شماره قرارداد: {r['contract']}\n📱 همراه مشتری: {r['phone'] or 'ثبت نشده'}")
+        lines.append(f"🏦 *{str(i).translate(fa)}. شعبه {escape_markdown(r['name'])}*\nمبلغ در معرض انتقال: *{millions(r['amount'])} میلیون ریال*\n"
+                     f"👤 {escape_markdown(r['customer'])} · {escape_markdown(r['facility'])}\n📄 شماره قرارداد: {escape_markdown(r['contract'])}\n📱 همراه مشتری: {escape_markdown(r['phone'] or 'ثبت نشده')}")
     return "\n\n".join(lines + ["🌱 سپاس از همراهی و پیگیری به‌موقع شما"])
 
 
@@ -7758,7 +7758,7 @@ def send_incoming_morning():
         if not user or not (user[7] or (user[3]=='deputy' and user[5] is not None)):
             continue
         msg = incoming_message(snapshot, day, holiday, None if user[7] else user[5])
-        if not send_message(chat, msg, parse_mode=None):
+        if not send_message(chat, msg, parse_mode="Markdown"):
             logger.warning("Incoming morning delivery unsuccessful for user id=%s", user[0])
 
 
