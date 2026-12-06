@@ -7708,7 +7708,9 @@ def _load_legacy_integer_offset(raw):
 # ============================================================
 INCOMING_MENU = "🔔 مدیریت ورودی‌های روزانه"
 INCOMING_CONFIRM = "✅ تأیید و جایگزینی آمار"
-INCOMING_TEST = "🧪 تست امروز"
+INCOMING_VIEW_TODAY = "🔎 مشاهده ورودی‌های کلان امروز"
+INCOMING_VIEW_TOMORROW = "🔎 مشاهده ورودی‌های کلان فردا"
+INCOMING_VIEW_MONTH_END = "📅 مشاهده ورودی‌های پایان ماه"
 INCOMING_MIN_RIAL = 1_000_000_000
 
 
@@ -7832,12 +7834,12 @@ def incoming_handle(chat_id, text, message, state):
             active = incoming_snapshot(metadata=True)
             status = f"ماه {active[0]} | {active[2]} پرونده کلان" if active else "هنوز آماری ثبت نشده است."
             user_states.update(chat_id, {'state':'INCOMING_FILE','incoming_draft':None})
-            kb = {'keyboard':[[{'text':INCOMING_TEST}],[{'text':'🔙 انصراف'}]], 'resize_keyboard':True}
-            send_message(chat_id, f"{INCOMING_MENU}\nآمار فعال: {status}\n📎 فایل ماه جاری (.xls یا .xlsx) را بفرستید یا «تست امروز» را برای مشاهده گزارش فعلی انتخاب کنید.", kb)
-        elif phase == 'INCOMING_FILE' and text == INCOMING_TEST:
-            day = get_shamsi_date()
-            report = incoming_message(incoming_snapshot(), day, get_iran_time().weekday()==4 or is_holiday(day))
-            send_message(chat_id, "🧪 پیش‌نمایش خصوصی گزارش صبحگاهی\n\n" + report, parse_mode="Markdown")
+            kb = {'keyboard': [[{'text': button}] for button in
+                               (INCOMING_VIEW_TODAY, INCOMING_VIEW_TOMORROW, INCOMING_VIEW_MONTH_END, '🔙 انصراف')],
+                  'resize_keyboard':True}
+            send_message(chat_id, f"{INCOMING_MENU}\nآمار فعال: {status}\n📎 فایل ماه جاری (.xls یا .xlsx) را بفرستید یا یکی از گزارش‌ها را انتخاب کنید.\n«پایان ماه» دو روز آخر ماه جاری را نشان می‌دهد.", kb)
+        elif phase == 'INCOMING_FILE' and text in (INCOMING_VIEW_TODAY, INCOMING_VIEW_TOMORROW, INCOMING_VIEW_MONTH_END):
+            send_incoming_admin_view(chat_id, text)
         elif phase == 'INCOMING_FILE':
             doc = message.get('document') or {}
             suffix = os.path.splitext(doc.get('file_name') or '')[1].lower()
@@ -7881,35 +7883,61 @@ def incoming_handle(chat_id, text, message, state):
     return True
 
 
-def incoming_message(snapshot, day, holiday, branch=None, report_day=None):
+def send_incoming_admin_view(chat_id, selection):
+    today = get_shamsi_date()
+    if selection == INCOMING_VIEW_TODAY:
+        days, label = (today,), "امروز"
+    elif selection == INCOMING_VIEW_TOMORROW:
+        days, label = (_shamsi_string(add_days_to_shamsi(today, 1)),), "فردا"
+    elif selection == INCOMING_VIEW_MONTH_END:
+        _, last = get_shamsi_month_range()
+        days = (_shamsi_string(add_days_to_shamsi(last, -1)), last)
+        label = "پایان ماه"
+    else:
+        return
+    snapshot = incoming_snapshot()
+    for day in days:
+        holiday = _shamsi_date_obj(day).togregorian().weekday() == 4 or is_holiday(day)
+        msg = incoming_message(snapshot, day, holiday, view_label=label)
+        send_message(chat_id, msg, parse_mode="Markdown")
+
+
+def incoming_message(snapshot, day, holiday, branch=None, report_day=None, *, view_label=None):
     fa = str.maketrans("0123456789,", "۰۱۲۳۴۵۶۷۸۹٬")
     def millions(rials):
         return f"{(rials + 500_000) // 1_000_000:,}".translate(fa)
-    target = "فردا" if report_day else "امروز"
-    if report_day:
+    if view_label:
+        head = f"🔎 *ورودی‌های کلان مطالبات | {view_label}*\n📅 تاریخ انتقال: {get_shamsi_date_formatted(day)}"
+    elif report_day:
         head = (f"🔔 *ورودی‌های کلان مطالبات فردا*\n📅 تاریخ گزارش: {get_shamsi_date_formatted(report_day)} · 🕣 ۸:۳۰ صبح\n"
                 f"🎯 تاریخ انتقال در صورت عدم پرداخت: *{get_shamsi_date_formatted(day)}*")
     else:
         head = f"🔔 *ورودی‌های کلان مطالبات امروز*\n📅 {get_shamsi_date_formatted(day)} · 🕣 ۸:۳۰ صبح"
     head = head.translate(fa) + (" · روز تعطیل" if holiday else "")
     if not snapshot or snapshot[0] != day[:7]:
+        if view_label:
+            return head + "\n\n⚠️ فایل تأییدشدهٔ ماهِ تاریخ انتقال در دسترس نیست."
         if report_day:
             return head + "\n\n⚠️ آمار ورودی‌های فردا به‌روز نیست؛ فایل تأییدشدهٔ ماهِ تاریخ انتقال در دسترس نیست."
         return head + "\n\n⚠️ آمار ورودی‌های شعب به‌روز نیست؛ فایل تأییدشده ماه جاری در دسترس نیست."
     cases = sorted((r for r in snapshot[2] if r['amount'] >= INCOMING_MIN_RIAL and r['date']==day and (branch is None or r['branch']==branch)),
                    key=lambda r: -r['amount'])
     if not cases:
+        if view_label:
+            return head + "\n\n✅ برای این تاریخ ورودی کلان مطالباتی با مبلغ ۱٬۰۰۰ میلیون ریال و بیشتر وجود ندارد."
         if report_day:
-            return head + f"\n\n✅ طبق فایل تأییدشده، برای {target} ورودی کلان مطالباتی با مبلغ ۱٬۰۰۰ میلیون ریال و بیشتر وجود ندارد."
+            return head + "\n\n✅ طبق فایل تأییدشده، برای فردا ورودی کلان مطالباتی با مبلغ ۱٬۰۰۰ میلیون ریال و بیشتر وجود ندارد."
         return head + "\n\n✅ طبق فایل ماه جاری، امروز ورودی کلان مطالباتی با مبلغ ۱٬۰۰۰ میلیون ریال و بیشتر وجود ندارد."
-    opening = 'برای فردا،' if report_day else 'امروز'
-    lines = [head, "همکاران گرامی، صبح‌تان بخیر 🌤️\n" +
+    opening = 'در این تاریخ،' if view_label else ('برای فردا،' if report_day else 'امروز')
+    lines = [head, ("" if view_label else "همکاران گرامی، صبح‌تان بخیر 🌤️\n") +
              f"{opening} *{len(cases)} پرونده در {len({r['branch'] for r in cases})} شعبه* نیاز به پیگیری ویژه دارد.".translate(fa)
              + f"\n💰 *جمع مبلغ در معرض انتقال: {millions(sum(r['amount'] for r in cases))} میلیون ریال*"]
     for i, r in enumerate(cases, 1):
         lines.append(f"🏦 *{str(i).translate(fa)}. شعبه {escape_markdown(r['name'])}*\nمبلغ در معرض انتقال: *{millions(r['amount'])} میلیون ریال*\n"
                      f"👤 نام مشتری: {escape_markdown(r['customer'])}\n📋 نوع تسهیلات: {escape_markdown(r['facility'])}\n📄 شماره قرارداد: {escape_markdown(r['contract'])}\n📱 همراه مشتری: {escape_markdown(r['phone'] or 'ثبت نشده')}")
-    return "\n\n".join(lines + ["🌱 سپاس از همراهی و پیگیری به‌موقع شما"])
+    if not view_label:
+        lines.append("🌱 سپاس از همراهی و پیگیری به‌موقع شما")
+    return "\n\n".join(lines)
 
 
 def send_tomorrow_incoming_to_group():
