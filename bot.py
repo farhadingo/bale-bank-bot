@@ -7097,6 +7097,32 @@ def send_reminder_to_admin(chat_id, unreported_list):
         msg += f"🏢 {branch[1]} (معاون: {branch[2] or 'نامشخص'})\n"
     send_message(chat_id, msg)
 
+def send_scheduled_report_to_group(report_kind, text, parse_mode):
+    """Do not route any other reports or interactive replies to the group."""
+    if report_kind not in ('incoming', 'end_of_day'):
+        return
+    raw_id = os.getenv('REPORTS_GROUP_CHAT_ID', '').strip()
+    if not re.fullmatch(r'-?[1-9][0-9]{0,18}', raw_id):
+        return
+    if report_kind == 'incoming' and os.getenv('REPORTS_GROUP_ALLOW_CUSTOMER_DETAILS', '') != 'true':
+        return
+    try:
+        chat_id = int(raw_id)
+        response = get_http_session().get(f"{BASE_URL}/getChat", params={'chat_id': chat_id}, timeout=15)
+        payload = response.json()
+        chat = payload.get('result') or {}
+        if (not response.ok or not payload.get('ok') or chat.get('type') not in ('group', 'supergroup')
+                or str(chat.get('id')) != raw_id or chat.get('title') != 'کارگروه تخصصی وصول مطالبات'):
+            logger.warning("Scheduled group report skipped: destination could not be verified")
+            return
+        result = send_message(chat_id, text, parse_mode=parse_mode)
+        if not result or not all(isinstance(part, dict) and part.get('ok')
+                                 for part in (result if isinstance(result, list) else [result])):
+            logger.warning("Scheduled group report not confirmed: %s", report_kind)
+    except Exception as exc:
+        logger.warning("Scheduled group report failed: %s (%s)", report_kind, type(exc).__name__)
+
+
 def send_daily_report_to_admins():
     if not get_bot_status() or not get_auto_report_status():
         return
@@ -7109,6 +7135,14 @@ def send_daily_report_to_admins():
     admins = get_all_admins()
     if not admins:
         return
+    msg = format_end_of_day_report(analysis, shamsi_today)
+    for admin in admins:
+        admin_id = admin[1]
+        if admin_id:
+            send_message(admin_id, msg)
+
+
+def format_end_of_day_report(analysis, shamsi_today):
     msg = f"📊 **گزارش پایان روز** - {get_shamsi_date_formatted(shamsi_today)}\n"
     msg += f"━━━━━━━━━━━━━━━━━━\n"
     msg += f"💰 کل وصول استان: {analysis['today_total']//1_000_000:,.0f} میلیون ریال\n"
@@ -7121,10 +7155,18 @@ def send_daily_report_to_admins():
             msg += f"{i}. {name}: {amount//1_000_000:,.0f} میلیون ریال\n"
     msg += "\n📈 **تحلیل مدیریتی**\n"
     msg += generate_management_analysis(analysis)
-    for admin in admins:
-        admin_id = admin[1]
-        if admin_id:
-            send_message(admin_id, msg)
+    return msg
+
+
+def send_end_of_day_to_group():
+    if not os.getenv('REPORTS_GROUP_CHAT_ID', '').strip() or not get_bot_status():
+        return
+    day = get_shamsi_date()
+    analysis = get_today_performance_analysis()
+    if not analysis:
+        logger.warning("Group end-of-day report skipped: analysis unavailable")
+        return
+    send_scheduled_report_to_group('end_of_day', format_end_of_day_report(analysis, day), 'Markdown')
 
 def check_and_send_reminders():
     if not get_bot_status() or not get_auto_reminder_status():
@@ -7755,6 +7797,8 @@ def send_incoming_morning():
     day = get_shamsi_date()
     holiday = get_iran_time().weekday()==4 or is_holiday(day)
     snapshot = incoming_snapshot()
+    if get_bot_status():
+        send_scheduled_report_to_group('incoming', incoming_message(snapshot, day, holiday), 'Markdown')
     conn = get_db_connection()
     try:
         with conn, conn.cursor() as cur:
@@ -7779,6 +7823,8 @@ def start_scheduler():
     })
     scheduler.add_job(send_incoming_morning, CronTrigger(hour=8, minute=30, timezone=IRAN_TZ),
                       id='daily_incoming_morning', replace_existing=True)
+    scheduler.add_job(send_end_of_day_to_group, CronTrigger(hour=20, minute=0, timezone=IRAN_TZ),
+                      id='group_end_of_day', replace_existing=True)
     scheduler.add_job(
         check_and_send_reminders,
         CronTrigger(hour=15, minute=0),
@@ -7901,11 +7947,7 @@ def handle_message(message):
     try:
         chat_type = message.get('chat', {}).get('type', 'private')
         if chat_type != 'private':
-            text = message.get('text', '').strip()
-            if text and text.startswith('/'):
-                pass
-            else:
-                return
+            return
 
         chat_id = message['chat']['id']
         text = message.get('text', '').strip()
