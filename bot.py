@@ -7711,6 +7711,8 @@ INCOMING_CONFIRM = "✅ تأیید و جایگزینی آمار"
 INCOMING_VIEW_TODAY = "🔎 مشاهده ورودی‌های کلان امروز"
 INCOMING_VIEW_TOMORROW = "🔎 مشاهده ورودی‌های کلان فردا"
 INCOMING_VIEW_MONTH_END = "📅 مشاهده ورودی‌های پایان ماه"
+INCOMING_VIEW_CONTRACT_COUNTS = "📊 تعداد قراردادهای هر شعبه"
+INCOMING_CONTRACT_COUNTS_TITLE = "تعداد قرارداد های در معرض ورود به سرفصل سررسید گذشته برای هر شعبه"
 INCOMING_MIN_RIAL = 1_000_000_000
 
 
@@ -7747,7 +7749,8 @@ def incoming_parse(rows, branches, current_month):
         if main in codes and alt not in codes:
             codes[alt] = codes[main]
     indexes = month = None
-    cases, seen = [], set()
+    cases, seen = [], {}
+    monthly_contracts = {str(bid): set() for bid, _, _ in branches}
     count = 0
     for number, row in enumerate(rows, 1):
         if not any(v is not None and str(v).strip() for v in row):
@@ -7774,25 +7777,33 @@ def incoming_parse(rows, branches, current_month):
         amount = _normalize_excel_code(raw)
         if not branch or not source_name or not validate_shamsi_date(date) or date[:7] != month or amount is None:
             raise ValueError(f"ردیف {number}: کد شعبه، تاریخ انتقال یا مبلغ صحیح ریالی معتبر نیست.")
+        contract = str(int(contract)) if isinstance(contract, float) and contract.is_integer() else str(contract or '').strip()
+        contract = contract.translate(DIGIT_MAP)
+        if not contract:
+            raise ValueError(f"ردیف {number}: شماره قرارداد موجود نیست.")
+        monthly_contracts[str(branch[0])].add(contract)
         count += 1
         if int(amount) < INCOMING_MIN_RIAL:
             continue
-        contract = str(int(contract)) if isinstance(contract, float) and contract.is_integer() else str(contract or '').strip()
-        if not contract or not str(customer or '').strip() or not str(facility or '').strip():
+        if not str(customer or '').strip() or not str(facility or '').strip():
             raise ValueError(f"ردیف {number}: مشخصات پرونده ناقص است.")
         key = (branch[0], contract, date)
-        if key in seen:
-            raise ValueError(f"ردیف {number}: شماره قرارداد در همین شعبه و تاریخ تکراری است.")
-        seen.add(key)
         phone = _normalize_excel_code(phone) or ''
         if len(phone) == 10 and phone.startswith('9'):
             phone = '0' + phone
-        cases.append(dict(branch=branch[0], name=branch[1], facility=str(facility).strip(),
-                          customer=str(customer).strip(), contract=contract, amount=int(amount),
-                          date=date, phone=phone))
+        case = dict(branch=branch[0], name=branch[1], facility=str(facility).strip(),
+                    customer=str(customer).strip(), contract=contract, amount=int(amount),
+                    date=date, phone=phone)
+        if key in seen:
+            if seen[key] == case:
+                continue
+            raise ValueError(f"ردیف {number}: اطلاعات قرارداد کلان در همین شعبه و تاریخ با ردیف دیگر مغایرت دارد.")
+        seen[key] = case
+        cases.append(case)
     if indexes is None or not count:
         raise ValueError("ستون‌ها یا ردیف‌های آمار ماه جاری یافت نشد.")
-    return dict(month=month, cases=cases, count=count)
+    return dict(month=month, cases=cases, count=count,
+                contract_counts={bid: len(numbers) for bid, numbers in monthly_contracts.items()})
 
 
 def incoming_snapshot(draft=None, metadata=False):
@@ -7808,13 +7819,16 @@ def incoming_snapshot(draft=None, metadata=False):
                 else:
                     cur.execute("SELECT month_key, revision::text, cases FROM public.daily_incoming_snapshot WHERE singleton")
                 return cur.fetchone()
-            args = (draft['month'], str(uuid.uuid4()), json.dumps(draft['cases'], ensure_ascii=False))
+            revision = str(uuid.uuid4())
+            totals = {'revision': revision, 'branches': draft['contract_counts']}
+            args = (draft['month'], revision, json.dumps(draft['cases'], ensure_ascii=False), json.dumps(totals))
             if draft['base'] is None:
-                cur.execute("""INSERT INTO public.daily_incoming_snapshot(month_key,revision,cases)
-                               VALUES (%s,%s,%s) ON CONFLICT DO NOTHING""", args)
+                cur.execute("""INSERT INTO public.daily_incoming_snapshot(month_key,revision,cases,monthly_contract_counts)
+                               VALUES (%s,%s,%s,%s) ON CONFLICT DO NOTHING""", args)
             else:
                 cur.execute("""UPDATE public.daily_incoming_snapshot SET month_key=%s, revision=%s,
-                               cases=%s, uploaded_at=now() WHERE singleton AND revision=%s""", args+(draft['base'],))
+                               cases=%s, monthly_contract_counts=%s, uploaded_at=now()
+                               WHERE singleton AND revision=%s""", args+(draft['base'],))
             return cur.rowcount == 1
     finally:
         return_db_connection(conn)
@@ -7835,11 +7849,14 @@ def incoming_handle(chat_id, text, message, state):
             status = f"ماه {active[0]} | {active[2]} پرونده کلان" if active else "هنوز آماری ثبت نشده است."
             user_states.update(chat_id, {'state':'INCOMING_FILE','incoming_draft':None})
             kb = {'keyboard': [[{'text': button}] for button in
-                               (INCOMING_VIEW_TODAY, INCOMING_VIEW_TOMORROW, INCOMING_VIEW_MONTH_END, '🔙 انصراف')],
+                               (INCOMING_VIEW_TODAY, INCOMING_VIEW_TOMORROW, INCOMING_VIEW_MONTH_END,
+                                INCOMING_VIEW_CONTRACT_COUNTS, '🔙 انصراف')],
                   'resize_keyboard':True}
             send_message(chat_id, f"{INCOMING_MENU}\nآمار فعال: {status}\n📎 فایل ماه جاری (.xls یا .xlsx) را بفرستید یا یکی از گزارش‌ها را انتخاب کنید.\n«پایان ماه» دو روز آخر ماه جاری را نشان می‌دهد.", kb)
         elif phase == 'INCOMING_FILE' and text in (INCOMING_VIEW_TODAY, INCOMING_VIEW_TOMORROW, INCOMING_VIEW_MONTH_END):
             send_incoming_admin_view(chat_id, text)
+        elif phase == 'INCOMING_FILE' and text == INCOMING_VIEW_CONTRACT_COUNTS:
+            send_incoming_contract_counts(chat_id)
         elif phase == 'INCOMING_FILE':
             doc = message.get('document') or {}
             suffix = os.path.splitext(doc.get('file_name') or '')[1].lower()
@@ -7862,7 +7879,7 @@ def incoming_handle(chat_id, text, message, state):
             cases = draft['cases']
             user_states.update(chat_id, {'state':'INCOMING_CONFIRM','incoming_draft':draft})
             kb = {'keyboard':[[{'text':INCOMING_CONFIRM}],[{'text':'🔙 انصراف'}]], 'resize_keyboard':True}
-            send_message(chat_id, f"🔎 پیش‌نمایش ماه {draft['month']}\nردیف بررسی‌شده: {draft['count']:,}\nپرونده با مبلغ ۱٬۰۰۰ میلیون ریال و بیشتر: {len(cases):,}\nشعب دارای پرونده کلان: {len({r['branch'] for r in cases})}\nبا تأیید، فقط آمار فعال زنگ وصول جایگزین می‌شود.", kb)
+            send_message(chat_id, f"🔎 پیش‌نمایش ماه {draft['month']}\nردیف بررسی‌شده: {draft['count']:,}\nجمع شمارش قراردادهای یکتای شعب: {sum(draft['contract_counts'].values()):,}\nپرونده با مبلغ ۱٬۰۰۰ میلیون ریال و بیشتر: {len(cases):,}\nشعب دارای پرونده کلان: {len({r['branch'] for r in cases})}\nبا تأیید، فقط آمار فعال زنگ وصول جایگزین می‌شود.", kb)
         elif text == INCOMING_CONFIRM:
             draft = state.get('incoming_draft')
             if not draft or draft['month'] != get_shamsi_date()[:7]:
@@ -7881,6 +7898,47 @@ def incoming_handle(chat_id, text, message, state):
         logger.error("Incoming upload failed: %s", type(exc).__name__)
         send_message(chat_id, "❌ عملیات کامل نشد. فایل، نصب وابستگی‌ها و جدول زنگ وصول را بررسی کنید.")
     return True
+
+
+def send_incoming_contract_counts(chat_id):
+    title = f"📊 *{INCOMING_CONTRACT_COUNTS_TITLE}*"
+    conn = get_db_connection()
+    try:
+        with conn, conn.cursor() as cur:
+            cur.execute("""SELECT month_key, revision::text, monthly_contract_counts
+                           FROM public.daily_incoming_snapshot WHERE singleton""")
+            snapshot = cur.fetchone()
+            cur.execute("SELECT id, name FROM branches ORDER BY name, id")
+            branches = cur.fetchall()
+    finally:
+        return_db_connection(conn)
+    if not snapshot or snapshot[0] != get_shamsi_date()[:7]:
+        msg = title + "\n\n⚠️ فایل تأییدشدهٔ ماه جاری در دسترس نیست؛ لطفاً فایل ماه جاری را بارگذاری و تأیید کنید."
+    elif not snapshot[2] or snapshot[2].get('revision') != snapshot[1]:
+        msg = title + "\n\n⚠️ تعداد کل قراردادها برای فایل فعال هنوز محاسبه نشده است. همان فایل ماه جاری را دوباره بارگذاری و تأیید کنید."
+    else:
+        _, last_day = get_shamsi_month_range()
+        msg = format_incoming_contract_counts(title, snapshot[0], last_day, branches, snapshot[2]['branches'])
+    send_message(chat_id, msg, parse_mode="Markdown")
+
+
+def format_incoming_contract_counts(title, month, last_day, branches, counts):
+    fa = str.maketrans('0123456789,', '۰۱۲۳۴۵۶۷۸۹٬')
+
+    def number(value):
+        return f"{value:,}".translate(fa)
+
+    ranked = sorted(((name, counts.get(str(bid), 0)) for bid, name in branches),
+                    key=lambda row: (-row[1], row[0]))
+    first_label = get_shamsi_date_formatted(month + '/01').translate(fa)
+    last_label = get_shamsi_date_formatted(last_day).translate(fa)
+    lines = [title, f"📅 دورهٔ گزارش: {first_label} تا {last_label}", "",
+             f"📌 *{number(sum(n for _, n in ranked))} قرارداد در {number(sum(n > 0 for _, n in ranked))} شعبه*",
+             f"🏦 تعداد کل شعب در گزارش: {number(len(ranked))}", ""]
+    lines.extend(f"{number(i)}. {escape_markdown(name)} — *{number(n)} قرارداد*"
+                 for i, (name, n) in enumerate(ranked, 1))
+    lines.extend(("", "این شمارش بر اساس فایل ماهانه و بدون محدودیت مبلغ است. پرداخت‌های پس از تهیهٔ فایل در آن منعکس نمی‌شوند."))
+    return '\n'.join(lines)
 
 
 def send_incoming_admin_view(chat_id, selection):
