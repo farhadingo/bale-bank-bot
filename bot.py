@@ -7099,6 +7099,11 @@ def send_reminder_to_admin(chat_id, unreported_list):
     send_message(chat_id, msg)
 
 GROUP_MENU = "👥 حضور در گروه"
+GROUP_MANUAL_MENU = "✉️ ارسال پیام به گروه"
+GROUP_MANUAL_CONFIRM = "✅ تأیید ارسال به گروه"
+GROUP_MANUAL_NO_PHOTO = "⏭ ارسال بدون عکس"
+GROUP_MANUAL_PREFIX = "group_target_"
+GROUP_MANUAL_STATES = ('GROUP_PICK', 'GROUP_COMPOSE', 'GROUP_ADD_PHOTO', 'GROUP_CONFIRM')
 GROUP_REPORT_CONTROLS = {
     'all': "ارسال همه گزارش‌ها",
     'incoming': "ورودی‌های فردا (۸:۳۰)",
@@ -7149,11 +7154,153 @@ def handle_group_reports_menu(chat_id, text, state):
         elif os.getenv('REPORTS_GROUP_ALLOW_CUSTOMER_DETAILS', '') != 'true':
             status.append("\n⚠️ ارسال گزارش کامل صبحگاهی در Render مجاز نشده است.")
         keyboard.append([{'text': '🔙 بازگشت'}])
+        keyboard.insert(0, [{'text': GROUP_MANUAL_MENU}])
         user_states.update(chat_id, {'state': 'GROUP_REPORT_SETTINGS'})
         send_message(chat_id, '\n'.join(status), {'keyboard': keyboard, 'resize_keyboard': True}, parse_mode=None)
     except Exception as exc:
         logger.warning("Group report settings unavailable (%s)", type(exc).__name__)
         send_message(chat_id, "⚠️ وضعیت تنظیمات گروه فعلاً قابل بررسی نیست.")
+    return True
+
+
+def group_manual_get_chat(chat_id):
+    response = get_http_session().get(f"{BASE_URL}/getChat", params={'chat_id': chat_id}, timeout=10)
+    body = response.json()
+    chat = body.get('result') or {}
+    if (response.ok and body.get('ok') and chat.get('type') in ('group', 'supergroup')
+            and str(chat.get('id')) == str(chat_id) and chat.get('title')):
+        return chat['title']
+    return None
+
+
+def register_manual_group(message):
+    # Register only after a command from an already authenticated superadmin.
+    sender = message.get('from') or {}
+    sender_id = sender.get('id')
+    if sender.get('is_bot') or not sender_id or not is_super_admin_user(sender_id):
+        return
+    chat_id = message['chat'].get('id')
+    if not re.fullmatch(r'-?[1-9][0-9]{0,18}', str(chat_id)):
+        return
+    title = group_manual_get_chat(chat_id)
+    if title and set_feature_setting(GROUP_MANUAL_PREFIX + str(chat_id), title):
+        send_message(sender_id, f"✅ گروه «{title}» به فهرست مقصدهای ارسال دستی اضافه شد.", parse_mode=None)
+    else:
+        send_message(sender_id, "⚠️ گروه تأیید یا ثبت نشد. عضویت ربات در گروه را بررسی کنید.", parse_mode=None)
+
+
+def manual_group_choices():
+    conn = get_db_connection()
+    try:
+        with conn, conn.cursor() as cur:
+            cur.execute("SELECT key, value FROM feature_settings WHERE left(key, %s) = %s",
+                        (len(GROUP_MANUAL_PREFIX), GROUP_MANUAL_PREFIX))
+            groups = {key[len(GROUP_MANUAL_PREFIX):]: title for key, title in cur.fetchall()}
+    finally:
+        return_db_connection(conn)
+    configured = os.getenv('REPORTS_GROUP_CHAT_ID', '').strip()
+    if re.fullmatch(r'-?[1-9][0-9]{0,18}', configured):
+        groups.setdefault(configured, "کارگروه تخصصی وصول مطالبات")
+    valid = [(int(raw), title) for raw, title in groups.items()
+             if title and re.fullmatch(r'-?[1-9][0-9]{0,18}', raw)]
+    return {f"🏠 {i}. {title[:75]}": group_id
+            for i, (group_id, title) in enumerate(sorted(valid, key=lambda row: (row[1], row[0])), 1)}
+
+
+def group_manual_post(destination, source, text, photo=None):
+    # No automatic POST retries: after a timeout delivery may already have happened.
+    method = 'sendPhoto' if photo else 'sendMessage'
+    data = {'chat_id': destination}
+    if photo:
+        data.update(photo=photo, from_chat_id=source, caption=text)
+    else:
+        data['text'] = text
+    response = requests.post(f"{BASE_URL}/{method}", json=data, timeout=(10, 25))
+    return response.ok and response.json().get('ok') is True
+
+
+def handle_manual_group_message(chat_id, text, message, state, user_db_id):
+    phase = state.get('state')
+    if text != GROUP_MANUAL_MENU and phase not in GROUP_MANUAL_STATES:
+        return False
+
+    def reply(msg, *buttons):
+        keyboard = [[{'text': button}] for button in (*buttons, '🔙 انصراف') if button]
+        send_message(chat_id, msg, {'keyboard': keyboard, 'resize_keyboard': True}, parse_mode=None)
+
+    def finish():
+        user_states.update(chat_id, {'state': 'GROUP_REPORT_SETTINGS', 'manual_group': None,
+                                     'manual_group_choices': None})
+        handle_group_reports_menu(chat_id, GROUP_MENU, {})
+
+    def preview(draft):
+        if draft.get('photo') and not group_manual_post(chat_id, chat_id, draft['text'], draft['photo']):
+            reply("⚠️ بله پیش‌نمایش عکس را نپذیرفت. عکس را دوباره به‌صورت تصویر بفرستید یا بدون عکس ادامه دهید.",
+                  GROUP_MANUAL_NO_PHOTO if phase == 'GROUP_ADD_PHOTO' else '')
+            return
+        user_states.update(chat_id, {'state': 'GROUP_CONFIRM', 'manual_group': draft})
+        content = "" if draft.get('photo') else "\n\n" + draft['text']
+        reply(f"پیش‌نمایش خصوصی | مقصد: «{draft['title']}»{content}\n\nبرای انتشار، تأیید کنید.", GROUP_MANUAL_CONFIRM)
+
+    try:
+        if text == '🔙 انصراف' or (text == GROUP_MENU and phase in GROUP_MANUAL_STATES):
+            finish()
+        elif text == GROUP_MANUAL_MENU:
+            choices = manual_group_choices()
+            if not choices:
+                reply("گروهی در فهرست نیست. ربات را به گروه اضافه کنید و در همان گروه، از حساب سوپرادمین دستور /register_group را بفرستید.")
+                return True
+            user_states.update(chat_id, {'state': 'GROUP_PICK', 'manual_group': None,
+                                         'manual_group_choices': choices})
+            reply("مقصد را انتخاب کنید. برای افزودن گروهی دیگر، در همان گروه دستور /register_group را بفرستید.", *choices)
+        elif phase == 'GROUP_PICK':
+            group_id = (state.get('manual_group_choices') or {}).get(text)
+            title = group_manual_get_chat(group_id) if group_id is not None else None
+            if not title:
+                send_message(chat_id, "⚠️ مقصد از فهرست انتخاب نشده یا در دسترس نیست.", parse_mode=None)
+                return True
+            user_states.update(chat_id, {'state': 'GROUP_COMPOSE', 'manual_group_choices': None,
+                                         'manual_group': {'id': group_id, 'title': title, 'owner': user_db_id,
+                                                          'expires': time_module.monotonic() + 900}})
+            reply(f"مقصد: «{title}»\nمتن را بفرستید، یا یک عکس با توضیح دلخواه ارسال کنید.")
+        else:
+            draft = dict(state.get('manual_group') or {})
+            if draft.get('owner') != user_db_id or draft.get('expires', 0) <= time_module.monotonic():
+                send_message(chat_id, "پیش‌نویس منقضی شده است؛ دوباره مقصد را انتخاب کنید.", parse_mode=None)
+                finish()
+                return True
+            photos = message.get('photo') or []
+            photo = photos[-1].get('file_id') if photos else None
+            if phase == 'GROUP_COMPOSE':
+                body = (message.get('caption') or '').strip() if photo else text
+                if not (body or photo) or len(body) > 3700:
+                    reply("متن حداکثر ۳۷۰۰ نویسه یا عکس (نه سند) بفرستید.")
+                elif photo:
+                    preview(dict(draft, text=body, photo=photo))
+                else:
+                    user_states.update(chat_id, {'state': 'GROUP_ADD_PHOTO', 'manual_group': dict(draft, text=body)})
+                    reply("حالا عکس را بفرستید یا «ارسال بدون عکس» را انتخاب کنید. هنوز پیامی به گروه نرفته است.", GROUP_MANUAL_NO_PHOTO)
+            elif phase == 'GROUP_ADD_PHOTO':
+                if photo or text == GROUP_MANUAL_NO_PHOTO:
+                    preview(dict(draft, photo=photo))
+                else:
+                    reply("لطفاً یک عکس بفرستید یا بدون عکس ادامه دهید.", GROUP_MANUAL_NO_PHOTO)
+            elif text == GROUP_MANUAL_CONFIRM:
+                # Consume before sending so a repeated confirmation cannot publish twice.
+                user_states.update(chat_id, {'state': 'GROUP_REPORT_SETTINGS', 'manual_group': None})
+                if group_manual_get_chat(draft['id']) != draft['title']:
+                    send_message(chat_id, "⚠️ مقصد در دسترس نیست یا نام آن تغییر کرده است؛ ارسال انجام نشد.", parse_mode=None)
+                else:
+                    delivered = group_manual_post(draft['id'], chat_id, draft['text'], draft.get('photo'))
+                    send_message(chat_id, "✅ پیام در گروه منتشر شد." if delivered else
+                                 "⚠️ بله ارسال پیام را تأیید نکرد؛ پیش از تکرار، گروه را بررسی کنید.", parse_mode=None)
+                finish()
+            else:
+                reply("برای انتشار پیش‌نمایش، تأیید یا انصراف را انتخاب کنید.", GROUP_MANUAL_CONFIRM)
+    except Exception as exc:
+        logger.warning("Manual group operation failed (%s)", type(exc).__name__)
+        send_message(chat_id, "⚠️ عملیات تأیید نشد. اگر دکمه ارسال را زده‌اید، پیش از تکرار گروه را بررسی کنید.", parse_mode=None)
+        finish()
     return True
 
 
@@ -8165,6 +8312,11 @@ def handle_message(message):
     try:
         chat_type = message.get('chat', {}).get('type', 'private')
         if chat_type != 'private':
+            if chat_type in ('group', 'supergroup') and (message.get('text') or '').strip() == '/register_group':
+                try:
+                    register_manual_group(message)
+                except Exception as exc:
+                    logger.warning("Manual group registration failed (%s)", type(exc).__name__)
             return
 
         chat_id = message['chat']['id']
@@ -8185,7 +8337,8 @@ def handle_message(message):
                 return
             elif not ((current_state == "WAITING_FOR_RESTORE_FILE" and message.get('document'))
                       or (current_state == "WAITING_FOR_CAMPAIGN_MEDIA" and (message.get('document') or message.get('photo')))
-                      or (current_state in ("WAITING_FOR_ACTUAL_EXCEL_FILE", "INCOMING_FILE") and message.get('document'))):
+                      or (current_state in ("WAITING_FOR_ACTUAL_EXCEL_FILE", "INCOMING_FILE") and message.get('document'))
+                      or (current_state in ('GROUP_COMPOSE', 'GROUP_ADD_PHOTO') and (message.get('photo') or message.get('document')))):
                 return
 
         if not get_bot_status() and not is_super_admin_user(chat_id):
@@ -8400,6 +8553,8 @@ def handle_message(message):
         is_super_admin = user_data.get("is_super_admin", False)
 
         if chat_type == 'private' and is_super_admin:
+            if handle_manual_group_message(chat_id, text, message, user_state, user_db_id):
+                return
             if handle_group_reports_menu(chat_id, text, user_state) or incoming_handle(chat_id, text, message, user_state):
                 return
         # Independent read-only reporting; authorization above remains authoritative.
