@@ -1,10 +1,39 @@
 <!doctype html><html lang="fa" dir="rtl"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>امکانات ربات</title>
 <style>*{box-sizing:border-box}body{margin:0;background:#faf5f3;color:#38282b;font:16px/1.8 system-ui,sans-serif}main{max-width:720px;margin:auto;padding:16px}header,article,form{background:#fff;border:1px solid #eedfdb;border-radius:18px;padding:16px;margin-bottom:12px}header{background:#71243c;color:white}h1{font-size:1.2rem;margin:0}article{white-space:pre-wrap;overflow-wrap:anywhere}img{max-width:100%}.row{display:flex;gap:8px;margin:8px 0}.row button{flex:1}button,input,textarea{font:inherit;width:100%;border:1px solid #d8c8cb;border-radius:12px;padding:8px;background:#fcf8f7}textarea{margin:6px 0}button:active{background:#f1dfe1}a{color:#821a3d}</style>
 <main><header><h1>امکانات ربات</h1>{{ s.user.full_name }} · {{ s.user.title }}</header>
-{% for m in s.messages %}<article>{{ m.text }}{% if m.file %}{% if m.image %}<img src="/mobile/files/{{ m.file }}" alt="نمودار گزارش">{% else %}<a href="/mobile/files/{{ m.file }}">دریافت فایل</a>{% endif %}{% endif %}</article>{% endfor %}
+{% for m in s.messages %}<article>{% if m.ios_invite %}
+<label>لینک خصوصی دعوت آیفون<input dir="ltr" class="invite-url" readonly value="{{ m.ios_invite }}"></label>
+<div class="row"><button type="button" data-invite="share">اشتراک‌گذاری</button><button type="button" data-invite="copy">کپی لینک</button></div>
+<span role="status" class="invite-status"></span>
+{% else %}{{ m.text }}{% if m.file %}{% if m.image %}<img src="/mobile/files/{{ m.file }}" alt="نمودار گزارش">{% else %}<a href="/mobile/files/{{ m.file }}">دریافت فایل</a>{% endif %}{% endif %}{% endif %}</article>{% endfor %}
+{% if s.state.state in ('IOS_INVITE_ISSUE','IOS_INVITE_REVOKE') %}
+<form method="post" action="/mobile/command">
+<input type="hidden" name="nonce" value="{{ s.nonce }}">
+<label>شمارهٔ کارمندی<input name="text" inputmode="numeric" dir="ltr" maxlength="20" required autocomplete="off"></label>
+<button>تأیید شمارهٔ کارمندی</button><button name="choice" value="🔙 انصراف" formnovalidate>🔙 انصراف</button>
+</form>
+{% else %}
 <form method="post" action="/mobile/command" enctype="multipart/form-data" onsubmit="document.getElementById('waiting').hidden=false">
 <input type="hidden" name="nonce" value="{{ s.nonce }}">
 {% if s.state.state == 'LOGGED_IN' and s.user.role == 'deputy' and s.user.branch_id %}<div class="row"><button name="choice" value="🔔 ورودی‌های کلان امروز شعبه">🔔 ورودی‌های کلان امروز شعبه</button></div>{% endif %}
 {% for row in s.menu.get('keyboard',[]) %}<div class="row">{% for button in row %}<button name="choice" value="{{ button.text }}">{{ button.text }}</button>{% endfor %}</div>{% endfor %}
-{% if s.state.state != 'LOGGED_IN' %}<label>پاسخ شما<textarea name="text" maxlength="4096"></textarea></label>{% if s.state.state in ('WAITING_FOR_ACTUAL_EXCEL_FILE','WAITING_FOR_RESTORE_FILE','WAITING_FOR_CAMPAIGN_MEDIA') %}<input type="file" name="attachment">{% elif s.user.is_super_admin and s.state.state == 'INCOMING_FILE' %}<label>فایل ورودی ماه جاری<input type="file" name="attachment" accept=".xls,.xlsx"></label>{% elif s.user.is_super_admin and s.state.state in ('GROUP_COMPOSE','GROUP_ADD_PHOTO') %}<label>عکس گروه (JPEG یا PNG)<input type="file" name="attachment" accept="image/jpeg,image/png"></label>{% endif %}<button>ارسال پاسخ</button>{% endif %}
-<p id="waiting" hidden role="status">درخواست در حال انجام است، لطفاً صبر کنید…</p></form></main></html>
+{% if s.state.state not in ('LOGGED_IN','IOS_INVITE_MENU') %}<label>پاسخ شما<textarea name="text" maxlength="4096"></textarea></label>{% if s.state.state in ('WAITING_FOR_ACTUAL_EXCEL_FILE','WAITING_FOR_RESTORE_FILE','WAITING_FOR_CAMPAIGN_MEDIA') %}<input type="file" name="attachment">{% elif s.user.is_super_admin and s.state.state == 'INCOMING_FILE' %}<label>فایل ورودی ماه جاری<input type="file" name="attachment" accept=".xls,.xlsx"></label>{% elif s.user.is_super_admin and s.state.state in ('GROUP_COMPOSE','GROUP_ADD_PHOTO') %}<label>عکس گروه (JPEG یا PNG)<input type="file" name="attachment" accept="image/jpeg,image/png"></label>{% endif %}<button>ارسال پاسخ</button>{% endif %}
+<p id="waiting" hidden role="status">درخواست در حال انجام است، لطفاً صبر کنید…</p></form>
+{% endif %}
+<script>
+document.querySelectorAll("[data-invite]").forEach(function(button){
+  button.addEventListener("click",async function(){
+    const box=button.closest("article"), field=box.querySelector(".invite-url"), status=box.querySelector(".invite-status");
+    if(button.dataset.invite==="share" && navigator.share){
+      try{await navigator.share({text:field.value});return;}catch(error){if(error.name==="AbortError")return;}
+    }
+    try{
+      await navigator.clipboard.writeText(field.value);
+      status.textContent="لینک کپی شد؛ فقط خصوصی برای صاحب حساب بفرستید.";
+    }catch(error){
+      field.focus();field.select();
+      status.textContent="لینک انتخاب شد؛ گزینهٔ کپی گوشی را بزنید.";
+    }
+  });
+});
+</script></main></html>

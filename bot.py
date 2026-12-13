@@ -36,6 +36,7 @@ import pickle
 import atexit
 import gzip
 import hashlib
+import secrets
 import binascii
 import hmac
 import uuid
@@ -7019,6 +7020,128 @@ def get_admin_keyboard():
         "resize_keyboard": True
     }
 
+IOS_INVITE_MENU = "📱 دعوت نصب آیفون"
+IOS_INVITE_NEW = "🔗 ساخت دعوت سه‌ماهه"
+IOS_INVITE_REVOKE = "🚫 لغو دعوت آیفون"
+IOS_INVITE_ORIGIN = "https://mellat-iphone.onrender.com/"
+IOS_INVITE_STATES = {"IOS_INVITE_MENU", "IOS_INVITE_ISSUE", "IOS_INVITE_REVOKE"}
+
+
+def get_ios_invite_keyboard():
+    return {
+        "keyboard": [[{"text": IOS_INVITE_NEW}], [{"text": IOS_INVITE_REVOKE}], [{"text": "🔙 انصراف"}]],
+        "resize_keyboard": True,
+    }
+
+
+def ios_invites_live():
+    try:
+        # Refuse to create time-limited invitations while the public app is still a demo.
+        check = requests.get(IOS_INVITE_ORIGIN + "ios-config.js", timeout=5, allow_redirects=False)
+        service = requests.get(
+            "https://uvpwvhmwuklqqmhgdorx.supabase.co/functions/v1/mellat-ios-web/health",
+            timeout=5, allow_redirects=False
+        )
+        body = service.json() if service.status_code == 200 else {}
+        return (check.status_code == 200 and check.text.splitlines()[0] == 'window.MELLAT_MODE="live";'
+                and body.get("ready") is True)
+    except (requests.RequestException, ValueError, IndexError, AttributeError):
+        return False
+
+
+def change_ios_invite(issuer_id, employee, issue):
+    if not re.fullmatch(r"[0-9]{1,20}", employee):
+        return "invalid", None
+    raw = secrets.token_urlsafe(32) if issue else None
+    conn = get_db_connection()
+    try:
+        with conn:
+            with conn.cursor() as cur:
+                cur.execute("SET LOCAL lock_timeout='2s'")
+                cur.execute("SET LOCAL statement_timeout='5s'")
+                cur.execute("""
+                    SELECT id FROM public.users WHERE id=%s AND is_active
+                    AND (is_super_admin IS TRUE OR role='super_admin') FOR SHARE
+                """, (issuer_id,))
+                if not cur.fetchone():
+                    return "forbidden", None
+                cur.execute("""
+                    SELECT id FROM public.users WHERE employee_number=%s AND is_active
+                    AND role IN ('deputy','admin','super_admin') FOR SHARE
+                """, (employee,))
+                person = cur.fetchone()
+                if not person:
+                    return "missing", None
+                account = person[0]
+                cur.execute("SELECT pg_advisory_xact_lock(178802936,%s::integer)", (account,))
+                cur.execute("""
+                    UPDATE mellat_ios_web.tickets SET revoked_at=now()
+                    WHERE account=%s AND consumed_at IS NULL AND revoked_at IS NULL AND expires>now()
+                """, (account,))
+                changed = cur.rowcount
+                if raw:
+                    cur.execute("""
+                        INSERT INTO mellat_ios_web.tickets(digest,employee,account,issuer,expires)
+                        VALUES (%s,%s,%s,%s,now()+interval '3 months')
+                    """, (hashlib.sha256(raw.encode("ascii")).hexdigest(), employee, account, issuer_id))
+                    return "issued", IOS_INVITE_ORIGIN + "#activate=" + raw
+                return ("revoked" if changed else "none"), None
+    finally:
+        return_db_connection(conn)
+
+
+def handle_ios_invite(chat_id, chat_type, text, state, user_data):
+    if state not in IOS_INVITE_STATES and not (state == "LOGGED_IN" and text == IOS_INVITE_MENU):
+        return False
+    super_admin = bool(user_data.get("is_super_admin") or user_data.get("role") == "super_admin")
+    if chat_type != "private" or not super_admin:
+        if chat_type == "private":
+            user_states.update(chat_id, {"state": "LOGGED_IN"})
+            send_message(chat_id, "⛔ این بخش فقط برای سوپرادمین است.")
+        return True
+    if text == "🔙 انصراف":
+        user_states.update(chat_id, {"state": "LOGGED_IN"})
+        send_message(chat_id, "به منوی اصلی برگشتید.", get_super_admin_keyboard())
+        return True
+    if state == "LOGGED_IN":
+        user_states.update(chat_id, {"state": "IOS_INVITE_MENU"})
+        send_message(chat_id, "📱 دعوت نصب آیفون\nدعوت را فقط در گفت‌وگوی خصوصی برای صاحب حساب بفرستید.", get_ios_invite_keyboard())
+        return True
+    if state == "IOS_INVITE_MENU":
+        if text not in (IOS_INVITE_NEW, IOS_INVITE_REVOKE):
+            send_message(chat_id, "یکی از گزینه‌ها را انتخاب کنید.", get_ios_invite_keyboard())
+            return True
+        user_states.update(chat_id, {"state": "IOS_INVITE_ISSUE" if text == IOS_INVITE_NEW else "IOS_INVITE_REVOKE"})
+        send_message(chat_id, "شمارهٔ کارمندی حساب مقصد را وارد کنید:", get_cancel_keyboard())
+        return True
+    employee = normalize_digits(text).strip()
+    if not re.fullmatch(r"[0-9]{1,20}", employee):
+        send_message(chat_id, "شمارهٔ کارمندی معتبر وارد کنید.", get_cancel_keyboard())
+        return True
+    issue = state == "IOS_INVITE_ISSUE"
+    if issue and not ios_invites_live():
+        user_states.update(chat_id, {"state": "IOS_INVITE_MENU"})
+        send_message(chat_id, "نسخهٔ متصل آیفون هنوز فعال نیست؛ دعوتی ساخته نشد.", get_ios_invite_keyboard())
+        return True
+    try:
+        result, link = change_ios_invite(user_data["db_id"], employee, issue)
+    except Exception:
+        logger.warning("iOS invitation service request failed")
+        send_message(chat_id, "ساخت یا لغو دعوت موقتاً ممکن نیست. دوباره تلاش کنید.", get_cancel_keyboard())
+        return True
+    user_states.update(chat_id, {"state": "IOS_INVITE_MENU"})
+    if link:
+        send_message(chat_id, "دعوت یک‌بارمصرف تا سه ماه معتبر است. پیام لینک را فقط خصوصی برای صاحب حساب بفرستید.", get_ios_invite_keyboard())
+        send_message(chat_id, link, parse_mode=None)
+    else:
+        label = {"missing": "حساب فعالی با این شماره پیدا نشد.",
+                 "revoked": "دعوت مصرف‌نشده لغو شد.",
+                 "none": "دعوت مصرف‌نشده‌ای پیدا نشد.",
+                 "forbidden": "دسترسی به این بخش مجاز نیست."}
+        send_message(chat_id, label.get(result, "درخواست انجام نشد."), get_ios_invite_keyboard())
+    return True
+
+
 def get_super_admin_keyboard():
     return {
         "keyboard": [
@@ -7029,6 +7152,7 @@ def get_super_admin_keyboard():
             [{"text": "👥 مدیریت کاربران"}, {"text": "📊 مدیریت گزارش‌ها"}],
             [{"text": "👥 مدیریت معاونین"}, {"text": "📋 مشاهده لاگ‌ها"}],
             [{"text": "📣 مرکز پیام‌رسانی"}],
+            [{"text": IOS_INVITE_MENU}],
             [{"text": "🔁 مدیریت جابه‌جایی معاونان"}],
             [{"text": "📊 گزارش امروز"}, {"text": "📈 گزارش ۱۰ روز اخیر"}],
             [{"text": "🏆 رتبه‌بندی شعب"}, {"text": "💹 آمار مفصل امروز"}],
@@ -8557,6 +8681,9 @@ def handle_message(message):
                 return
             if handle_group_reports_menu(chat_id, text, user_state) or incoming_handle(chat_id, text, message, user_state):
                 return
+        if handle_ios_invite(chat_id, chat_type, text, current_state, user_data):
+            return
+
         # Independent read-only reporting; authorization above remains authoritative.
         if r1405_handle(globals(), chat_id, text, user_data, user_state):
             return

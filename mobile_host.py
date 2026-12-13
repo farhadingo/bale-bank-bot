@@ -1,6 +1,7 @@
 """Start the existing bot and mount its authenticated Android interface."""
 import io
 import json
+import re
 import secrets
 import threading
 import time
@@ -109,6 +110,10 @@ class Transport:
         if str(data.get("chat_id")) != str(self.session.chat):
             return bot.get_http_session().post(url, **kwargs)
         item = {"text": data.get("text") or data.get("caption") or ""}
+        if (self.session.user.get("is_super_admin") or self.session.user.get("role") == "super_admin") and re.fullmatch(
+            re.escape(bot.IOS_INVITE_ORIGIN) + r"#activate=[A-Za-z0-9_-]{43}", item["text"]
+        ):
+            item = {"ios_invite": item["text"]}
         keyboard = data.get("reply_markup")
         if keyboard:
             self.session.menu = json.loads(keyboard) if isinstance(keyboard, str) else keyboard
@@ -218,6 +223,12 @@ def mobile_menu():
     session = current()
     with session.lock:
         return render_template("mobile_menu.html", s=session)
+
+
+@app.get(BASE+"/ios-invites/release")
+def ios_invites_release():
+    # A public deploy marker with no account or invitation information.
+    return {"version": "three-month-invites"}
 
 
 @app.post(BASE+"/command")
