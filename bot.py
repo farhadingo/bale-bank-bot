@@ -1820,7 +1820,7 @@ def check_existing_collection(branch_id, shamsi_date):
         conn = get_db_connection()
         with conn.cursor() as cur:
             cur.execute("""
-                SELECT id, deputy_amount, others_amount, created_at
+                SELECT id, deputy_amount, others_amount, created_at, updated_at
                 FROM collections
                 WHERE branch_id = %s AND shamsi_date = %s
             """, (branch_id, shamsi_date))
@@ -1830,7 +1830,8 @@ def check_existing_collection(branch_id, shamsi_date):
                     'id': result[0],
                     'deputy_amount': result[1],
                     'others_amount': result[2],
-                    'created_at': result[3]
+                    'created_at': result[3],
+                    'version': result[4]
                 }
             return None
     except Exception as e:
@@ -1857,7 +1858,7 @@ def can_edit_collection(collection_created_at):
 # ============================================================
 # ذخیره/بروزرسانی وصول با مدیریت امتیاز و محدودیت ویرایش
 # ============================================================
-def save_or_update_collection_with_note(branch_id, deputy_amount_millions, others_amount_millions, shamsi_date, user_id, note_text=None, update_existing=False):
+def save_or_update_collection_with_note(branch_id, deputy_amount_millions, others_amount_millions, shamsi_date, user_id, note_text=None, update_existing=False, expected_version=None):
     conn = None
     created_at_iran = get_iran_time()
     if not (0 <= deputy_amount_millions <= MAX_AMOUNT_MILLIONS and
@@ -1869,6 +1870,16 @@ def save_or_update_collection_with_note(branch_id, deputy_amount_millions, other
     try:
         conn = get_db_connection()
         with conn.cursor() as cur:
+            if shamsi_date != get_shamsi_date() or (update_existing and expected_version is None):
+                return False, None
+            cur.execute("""SELECT branch_id FROM users WHERE id=%s AND is_active
+                           AND role='deputy' AND is_super_admin IS NOT TRUE FOR SHARE""", (user_id,))
+            member = cur.fetchone()
+            if not member or branch_id is None or member[0] != branch_id:
+                return False, None
+            cur.execute("SELECT 1 FROM holidays WHERE shamsi_date=%s", (shamsi_date,))
+            if cur.fetchone():
+                return False, None
             if update_existing:
                 # ابتدا بررسی محدودیت ویرایش
                 cur.execute("SELECT created_at FROM collections WHERE branch_id = %s AND shamsi_date = %s", (branch_id, shamsi_date))
@@ -1880,9 +1891,9 @@ def save_or_update_collection_with_note(branch_id, deputy_amount_millions, other
                 cur.execute("""
                     UPDATE collections
                     SET deputy_amount = %s, others_amount = %s, recorded_by = %s, updated_at = %s
-                    WHERE branch_id = %s AND shamsi_date = %s
+                    WHERE branch_id = %s AND shamsi_date = %s AND updated_at = %s
                     RETURNING id
-                """, (deputy_amount, others_amount, user_id, created_at_iran, branch_id, shamsi_date))
+                """, (deputy_amount, others_amount, user_id, created_at_iran, branch_id, shamsi_date, expected_version))
                 result = cur.fetchone()
                 if result:
                     collection_id = result[0]
@@ -8688,6 +8699,16 @@ def handle_message(message):
         if r1405_handle(globals(), chat_id, text, user_data, user_state):
             return
 
+        if current_state in ("WAITING_FOR_EDIT_CONFIRMATION","WAITING_FOR_DEPUTY_AMOUNT","WAITING_FOR_OTHERS_AMOUNT","WAITING_FOR_NOTE"):
+            draft_scope = user_state.get("collection_scope") or {}
+            if (role != "deputy" or is_super_admin or branch_id is None or
+                    draft_scope.get("branch") != branch_id or draft_scope.get("owner") != user_db_id or
+                    draft_scope.get("day") != get_shamsi_date()):
+                user_states.update(chat_id, {"state":"LOGGED_IN","collection_scope":None,"collection_data":None})
+                send_message(chat_id,"⚠️ روز یا شعبهٔ فرم عوض شده است. چیزی ذخیره نشد؛ ثبت وصولی را دوباره شروع کنید.",
+                             get_keyboard(role,is_super_admin))
+                return
+
         # ===== State: انتخاب شعبه برای مشاهده همیار توسط مدیران =====
         if current_state == "WAITING_FOR_ASSISTANT_BRANCH":
             if not (role == 'admin' or is_super_admin):
@@ -8750,7 +8771,7 @@ def handle_message(message):
                 if others_amount is None or others_amount < 0:
                     raise ValueError
                 deputy_amount = user_state.get("deputy_amount", 0)
-                shamsi_today = get_shamsi_date()
+                shamsi_today = draft_scope["day"]
                 is_edit = user_state.get("edit_mode", False)
                 user_states.update(chat_id, {
                     "state": "WAITING_FOR_NOTE",
@@ -8777,7 +8798,7 @@ def handle_message(message):
                     shamsi_date=data.get("shamsi_date", get_shamsi_date()),
                     user_id=user_db_id,
                     note_text=None,
-                    update_existing=data.get("is_edit", False)
+                    update_existing=data.get("is_edit", False), expected_version=draft_scope.get("version")
                 )
                 user_states.update(chat_id, {"state": "LOGGED_IN"})
                 if success:
@@ -8785,7 +8806,7 @@ def handle_message(message):
                     msg = f"✅ ثبت شد.\n💰 جمع کل: {total:,.0f} میلیون ریال"
                     log_user_activity(user_db_id, "collection_add", f"ثبت وصول شعبه {branch_name} - مبلغ: {total} میلیون ریال")
                 else:
-                    msg = "❌ خطا در ثبت اطلاعات. (ممکن است زمان ویرایش گذشته باشد)"
+                    msg = "⚠️ چیزی ذخیره نشد؛ وضعیت شعبه، روز یا رکورد عوض شده است، یا ثبت فعلاً ممکن نیست. دوباره فرم را باز کنید."
                 keyboard = get_keyboard(role, is_super_admin)
                 send_message(chat_id, msg, keyboard)
                 return
@@ -8798,7 +8819,7 @@ def handle_message(message):
                     shamsi_date=data.get("shamsi_date", get_shamsi_date()),
                     user_id=user_db_id,
                     note_text=note_text,
-                    update_existing=data.get("is_edit", False)
+                    update_existing=data.get("is_edit", False), expected_version=draft_scope.get("version")
                 )
                 user_states.update(chat_id, {"state": "LOGGED_IN"})
                 if success:
@@ -8806,7 +8827,7 @@ def handle_message(message):
                     msg = f"✅ ثبت شد.\n💰 جمع کل: {total:,.0f} میلیون ریال\n📝 یادداشت: {escape_markdown(text)}"
                     log_user_activity(user_db_id, "collection_add_with_note", f"ثبت وصول با یادداشت برای شعبه {branch_name}")
                 else:
-                    msg = "❌ خطا در ثبت اطلاعات. (ممکن است زمان ویرایش گذشته باشد)"
+                    msg = "⚠️ چیزی ذخیره نشد؛ وضعیت شعبه، روز یا رکورد عوض شده است، یا ثبت فعلاً ممکن نیست. دوباره فرم را باز کنید."
                 keyboard = get_keyboard(role, is_super_admin)
                 send_message(chat_id, msg, keyboard)
                 return
@@ -11931,7 +11952,8 @@ def handle_message(message):
                 existing = check_existing_collection(branch_id, shamsi_today)
                 if existing:
                     if can_edit_collection(existing['created_at']):
-                        user_states.update(chat_id, {"state": "WAITING_FOR_EDIT_CONFIRMATION"})
+                        user_states.update(chat_id, {"state": "WAITING_FOR_EDIT_CONFIRMATION", "collection_scope":
+                            {"owner":user_db_id,"branch":branch_id,"day":shamsi_today,"version":existing["version"]}})
                         confirm_keyboard = {
                             "keyboard": [[{"text": "📝 بله، ویرایش شود"}, {"text": "❌ خیر، لغو شود"}]],
                             "resize_keyboard": True
@@ -11962,7 +11984,8 @@ def handle_message(message):
                         )
                         send_message(chat_id, msg, get_deputy_keyboard())
                 else:
-                    user_states.update(chat_id, {"state": "WAITING_FOR_DEPUTY_AMOUNT", "edit_mode": False})
+                    user_states.update(chat_id, {"state": "WAITING_FOR_DEPUTY_AMOUNT", "edit_mode": False, "collection_scope":
+                        {"owner":user_db_id,"branch":branch_id,"day":shamsi_today,"version":None}})
                     send_message(chat_id, "📝 لطفاً میزان وصولی خود (معاون) را به **میلیون ریال** وارد کنید:", get_cancel_keyboard())
                 return
 
