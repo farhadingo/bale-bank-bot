@@ -1858,6 +1858,42 @@ def can_edit_collection(collection_created_at):
 # ============================================================
 # ذخیره/بروزرسانی وصول با مدیریت امتیاز و محدودیت ویرایش
 # ============================================================
+BOT_COLLECTION_APP_ONLY = (
+    "ثبت وصولی روزانه باید از طریق اپلیکیشن انجام شود. "
+    "برای دریافت لینک دانلود اپلیکیشن یا لینک ورود تحت وب (برای کاربران آیفون) "
+    "به کارگروه تخصصی وصول مطالبات اداره حقوقی در پیام‌رسان بله مراجعه نمایید."
+)
+
+
+def bot_collection_allowed(cur, lock_for_write=False):
+    cur.execute("SELECT pg_catalog.to_regclass('mellat_android.bot_collection_policy') IS NOT NULL")
+    if not cur.fetchone()[0]:
+        return True  # Existing installations without the optional migration keep working.
+    query = "SELECT bot_enabled FROM mellat_android.bot_collection_policy WHERE singleton"
+    cur.execute(query + (" FOR SHARE" if lock_for_write else ""))
+    row = cur.fetchone()
+    if row is None:
+        raise RuntimeError("Daily collection channel not ready")
+    return row[0] is True
+
+
+def check_bot_collection_channel():
+    conn = None
+    try:
+        conn = get_db_connection()
+        with conn.cursor() as cur:
+            return bot_collection_allowed(cur)
+    except Exception:
+        logger.warning("Unable to read daily collection channel")
+        return None
+    finally:
+        if conn is not None:
+            try:
+                conn.rollback()
+            finally:
+                return_db_connection(conn)
+
+
 def save_or_update_collection_with_note(branch_id, deputy_amount_millions, others_amount_millions, shamsi_date, user_id, note_text=None, update_existing=False, expected_version=None):
     conn = None
     created_at_iran = get_iran_time()
@@ -1872,6 +1908,10 @@ def save_or_update_collection_with_note(branch_id, deputy_amount_millions, other
         with conn.cursor() as cur:
             if shamsi_date != get_shamsi_date() or (update_existing and expected_version is None):
                 return False, None
+            # Prevent a policy change from racing a save or an edit.
+            if not bot_collection_allowed(cur, lock_for_write=True):
+                conn.rollback()
+                return None, None
             cur.execute("""SELECT branch_id FROM users WHERE id=%s AND is_active
                            AND role='deputy' AND is_super_admin IS NOT TRUE FOR SHARE""", (user_id,))
             member = cur.fetchone()
@@ -8805,6 +8845,8 @@ def handle_message(message):
                     total = data.get("deputy_amount", 0) + data.get("others_amount", 0)
                     msg = f"✅ ثبت شد.\n💰 جمع کل: {total:,.0f} میلیون ریال"
                     log_user_activity(user_db_id, "collection_add", f"ثبت وصول شعبه {branch_name} - مبلغ: {total} میلیون ریال")
+                elif success is None:
+                    msg = BOT_COLLECTION_APP_ONLY
                 else:
                     msg = "⚠️ چیزی ذخیره نشد؛ وضعیت شعبه، روز یا رکورد عوض شده است، یا ثبت فعلاً ممکن نیست. دوباره فرم را باز کنید."
                 keyboard = get_keyboard(role, is_super_admin)
@@ -8826,6 +8868,8 @@ def handle_message(message):
                     total = data.get("deputy_amount", 0) + data.get("others_amount", 0)
                     msg = f"✅ ثبت شد.\n💰 جمع کل: {total:,.0f} میلیون ریال\n📝 یادداشت: {escape_markdown(text)}"
                     log_user_activity(user_db_id, "collection_add_with_note", f"ثبت وصول با یادداشت برای شعبه {branch_name}")
+                elif success is None:
+                    msg = BOT_COLLECTION_APP_ONLY
                 else:
                     msg = "⚠️ چیزی ذخیره نشد؛ وضعیت شعبه، روز یا رکورد عوض شده است، یا ثبت فعلاً ممکن نیست. دوباره فرم را باز کنید."
                 keyboard = get_keyboard(role, is_super_admin)
@@ -11945,6 +11989,11 @@ def handle_message(message):
                 return
 
             if text == "💰 ثبت وصولی روزانه":
+                channel = check_bot_collection_channel()
+                if channel is not True:
+                    notice = BOT_COLLECTION_APP_ONLY if channel is False else "❌ امکان بررسی مسیر ثبت وصولی نیست. کمی بعد دوباره تلاش کنید."
+                    send_message(chat_id, notice, get_deputy_keyboard())
+                    return
                 shamsi_today = get_shamsi_date()
                 if is_holiday(shamsi_today):
                     send_message(chat_id, f"📅 امروز {get_shamsi_date_formatted(shamsi_today)} تعطیل است، نیازی به ثبت وصول نیست.", get_deputy_keyboard())
