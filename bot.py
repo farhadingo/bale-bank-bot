@@ -8404,11 +8404,70 @@ def send_incoming_morning():
             logger.warning("Incoming morning delivery unsuccessful for user id=%s", user[0])
 
 
+def deliver_app_collection_notices():
+    conn = None
+    try:
+        conn = get_db_connection()
+        for _ in range(12):
+            with conn:
+                with conn.cursor() as cur:
+                    cur.execute("SELECT to_regclass('mellat_android.app_collection_bale_notice')")
+                    if cur.fetchone()[0] is None:
+                        return
+                    cur.execute("""WITH next AS (
+                          SELECT id FROM mellat_android.app_collection_bale_notice
+                          WHERE next_attempt<=now() ORDER BY next_attempt,id LIMIT 1 FOR UPDATE SKIP LOCKED
+                        ), claimed AS (
+                          UPDATE mellat_android.app_collection_bale_notice n
+                          SET attempts=n.attempts+1,
+                              next_attempt=now()+make_interval(secs=>least(3600, 90*(1+least(n.attempts,39))))
+                          FROM next WHERE n.id=next.id
+                          RETURNING n.*
+                        )
+                        SELECT n.id,u.telegram_id,b.name,a.full_name,n.day,n.deputy,n.others,n.recorded_at
+                        FROM claimed n
+                        LEFT JOIN public.users u ON u.id=n.recipient AND u.is_active
+                            AND (u.is_super_admin OR u.role='super_admin') AND u.telegram_id>0
+                        LEFT JOIN public.branches b ON b.id=n.branch
+                        LEFT JOIN public.users a ON a.id=n.actor""")
+                    row = cur.fetchone()
+            if row is None:
+                return
+            notice_id, chat, branch, actor, day, deputy, others, stamp = row
+            if chat is not None:
+                text = format_app_collection_notice(branch, actor, day, deputy, others, stamp)
+                result = send_message_chunk(chat, text, parse_mode="Markdown")
+                if not isinstance(result, dict) or result.get("ok") is not True:
+                    continue
+            with conn:
+                with conn.cursor() as cur:
+                    cur.execute("DELETE FROM mellat_android.app_collection_bale_notice WHERE id=%s", (notice_id,))
+    except Exception:
+        logger.warning("App collection notice delivery could not finish")
+    finally:
+        if conn is not None:
+            return_db_connection(conn)
+
+
+def format_app_collection_notice(branch, actor, day, deputy, others, stamp):
+    branch = escape_markdown(" ".join((branch or "نامشخص").split()))
+    actor = escape_markdown(" ".join((actor or "نامشخص").split()))
+    return (f"🔔 **ثبت وصول جدید**\n━━━━━━━━━━━━━━━━━━\n"
+            f"🏢 شعبه: {branch}\n👤 ثبت‌کننده: {actor}\n"
+            f"📅 تاریخ: {get_shamsi_date_formatted(day)}\n"
+            f"👤 وصولی معاون: {deputy / 1_000_000:,.0f} میلیون ریال\n"
+            f"👥 وصولی همکاران: {others / 1_000_000:,.0f} میلیون ریال\n"
+            f"💰 جمع کل: {(deputy + others) / 1_000_000:,.0f} میلیون ریال\n"
+            f"⏰ زمان: {stamp.astimezone(IRAN_TZ):%H:%M:%S}")
+
+
 def start_scheduler():
     global _scheduler
     scheduler = BackgroundScheduler(timezone='Asia/Tehran', job_defaults={
         'coalesce': True, 'max_instances': 1, 'misfire_grace_time': 300
     })
+    scheduler.add_job(deliver_app_collection_notices, 'interval', seconds=15,
+                      id='app_collection_bale_notice', replace_existing=True)
     scheduler.add_job(send_incoming_morning, CronTrigger(hour=8, minute=30, timezone=IRAN_TZ),
                       id='daily_incoming_morning', replace_existing=True)
     scheduler.add_job(send_tomorrow_incoming_to_group, CronTrigger(hour=8, minute=30, timezone=IRAN_TZ),
