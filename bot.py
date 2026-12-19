@@ -1859,9 +1859,9 @@ def can_edit_collection(collection_created_at):
 # ذخیره/بروزرسانی وصول با مدیریت امتیاز و محدودیت ویرایش
 # ============================================================
 BOT_COLLECTION_APP_ONLY = (
-    "ثبت وصولی روزانه باید از طریق اپلیکیشن انجام شود. "
-    "برای دریافت لینک دانلود اپلیکیشن یا لینک ورود تحت وب (برای کاربران آیفون) "
-    "به کارگروه تخصصی وصول مطالبات اداره حقوقی در پیام‌رسان بله مراجعه نمایید."
+    "ثبت وصولی روزانه از طریق ربات بله در حال حاضر غیرفعال است. "
+    "لطفاً وصولی شعبه را در اپلیکیشن «همیار وصول ملت» یا نسخهٔ وب آیفون ثبت کنید. "
+    "راهنمای دریافت برنامه در گروه کارگروه تخصصی وصول مطالبات ادارهٔ حقوقی در پیام‌رسان بله در دسترس است."
 )
 
 
@@ -4134,7 +4134,11 @@ def r1405_handle(api, chat_id, text, user, state):
     states = api['user_states']
     selection = dict(state.get('report1405', {})) if active else {}
     selection['chat_id'] = chat_id
-    manager = user['role']=='admin' or user.get('is_super_admin',False)
+    manager = user['role'] in ('admin','super_admin') or user.get('is_super_admin',False)
+    if not manager:
+        states.update(chat_id,{'state':'LOGGED_IN','report1405':{}})
+        api['send_message'](chat_id,'این گزارش فقط برای مدیران در دسترس است.',api['get_keyboard'](user['role'],False))
+        return True
     def send(message, markup=None):
         api['send_message'](chat_id,message,markup or r1405_keyboard(),parse_mode=None)
     if text in (r1405_BACK,'🔙 انصراف','🔙 خروج'):
@@ -7039,7 +7043,6 @@ def send_maintenance_message(chat_id):
 def get_deputy_keyboard():
     return {
         "keyboard": [
-            [{"text": "۱۴۰۵۰۸۱۴"}],
             [{"text": "🤖 همیار وصول مطالبات"}],
             [{"text": "💰 ثبت وصولی روزانه"}, {"text": "📊 گزارش وصولی"}],
             [{"text": "📈 مقایسه عملکرد"}, {"text": "📋 مشاهده ثبت امروز"}],
@@ -7072,7 +7075,7 @@ def get_admin_keyboard():
     }
 
 IOS_INVITE_MENU = "📱 دعوت نصب آیفون"
-IOS_INVITE_NEW = "🔗 ساخت دعوت سه‌ماهه"
+IOS_INVITE_NEW = "🔗 ساخت دعوت شش‌ماهه"
 IOS_INVITE_REVOKE = "🚫 لغو دعوت آیفون"
 IOS_INVITE_ORIGIN = "https://mellat-iphone.onrender.com/"
 IOS_INVITE_STATES = {"IOS_INVITE_MENU", "IOS_INVITE_ISSUE", "IOS_INVITE_REVOKE"}
@@ -7133,7 +7136,7 @@ def change_ios_invite(issuer_id, employee, issue):
                 if raw:
                     cur.execute("""
                         INSERT INTO mellat_ios_web.tickets(digest,employee,account,issuer,expires)
-                        VALUES (%s,%s,%s,%s,now()+interval '3 months')
+                        VALUES (%s,%s,%s,%s,now()+interval '6 months')
                     """, (hashlib.sha256(raw.encode("ascii")).hexdigest(), employee, account, issuer_id))
                     return "issued", IOS_INVITE_ORIGIN + "#activate=" + raw
                 return ("revoked" if changed else "none"), None
@@ -7182,7 +7185,7 @@ def handle_ios_invite(chat_id, chat_type, text, state, user_data):
         return True
     user_states.update(chat_id, {"state": "IOS_INVITE_MENU"})
     if link:
-        send_message(chat_id, "دعوت یک‌بارمصرف تا سه ماه معتبر است. پیام لینک را فقط خصوصی برای صاحب حساب بفرستید.", get_ios_invite_keyboard())
+        send_message(chat_id, "دعوت یک‌بارمصرف تا شش ماه معتبر است. پیام لینک را فقط خصوصی برای صاحب حساب بفرستید.", get_ios_invite_keyboard())
         send_message(chat_id, link, parse_mode=None)
     else:
         label = {"missing": "حساب فعالی با این شماره پیدا نشد.",
@@ -7193,9 +7196,58 @@ def handle_ios_invite(chat_id, chat_type, text, state, user_data):
     return True
 
 
+def handle_collection_channel_menu(chat_id, chat_type, text, state, user):
+    menu = "⚙ کانال ثبت وصولی"
+    choices = {"ربات و اپلیکیشن": (True, True), "فقط اپلیکیشن و وب آیفون": (False, True), "فقط ربات بله": (True, False)}
+    back = "🔙 بازگشت"
+    if not (state == "COLLECTION_CHANNEL_MENU" or (state == "LOGGED_IN" and text == menu)):
+        return False
+    if chat_type != "private" or not (user.get("is_super_admin") or user.get("role") == "super_admin"):
+        return True
+    if text == back:
+        user_states.update(chat_id, {"state": "LOGGED_IN", "channel_revision": None})
+        send_message(chat_id, "به منوی اصلی برگشتید.", get_super_admin_keyboard())
+        return True
+    conn = None
+    try:
+        conn = get_db_connection()
+        with conn:
+            with conn.cursor() as cur:
+                actor = user["db_id"]
+                if state == "COLLECTION_CHANNEL_MENU" and text in choices:
+                    bot, app_enabled = choices[text]
+                    saved_revision = user_states.get(chat_id, {}).get("channel_revision")
+                    cur.execute("""UPDATE mellat_android.bot_collection_policy
+                        SET bot_enabled=%s, app_enabled=%s, revision=revision+1, changed_at=now(), changed_by=%s
+                        WHERE singleton AND revision=%s AND EXISTS
+                          (SELECT 1 FROM public.users WHERE id=%s AND is_active AND (is_super_admin OR role='super_admin'))
+                        RETURNING revision""", (bot, app_enabled, actor, saved_revision, actor))
+                    prefix = "تنظیم ذخیره شد.\n" if cur.fetchone() else "تنظیم تغییر کرده است؛ دوباره انتخاب کنید.\n"
+                else:
+                    prefix = ""
+                cur.execute("""SELECT bot_enabled,app_enabled,revision FROM mellat_android.bot_collection_policy
+                    WHERE singleton AND EXISTS
+                      (SELECT 1 FROM public.users WHERE id=%s AND is_active AND (is_super_admin OR role='super_admin'))""", (actor,))
+                row = cur.fetchone()
+                if row is None:
+                    raise ValueError("Channel settings unavailable")
+        status = next(label for label, pair in choices.items() if pair == row[:2])
+        user_states.update(chat_id, {"state": "COLLECTION_CHANNEL_MENU", "channel_revision": row[2]})
+        keyboard = {"keyboard": [[{"text": label}] for label in [*choices, back]], "resize_keyboard": True}
+        send_message(chat_id, prefix + "مسیر فعال ثبت وصولی: " + status, keyboard)
+    except Exception:
+        logger.warning("Unable to manage daily collection channels in Bale")
+        send_message(chat_id, "تنظیم کانال ثبت وصولی فعلاً در دسترس نیست.")
+    finally:
+        if conn is not None:
+            return_db_connection(conn)
+    return True
+
+
 def get_super_admin_keyboard():
     return {
         "keyboard": [
+            [{"text": "⚙ کانال ثبت وصولی"}],
             [{"text": "👥 حضور در گروه"}],
             [{"text": "🔔 مدیریت ورودی‌های روزانه"}],
             [{"text": "۱۴۰۵۰۸۱۴"}],
@@ -8733,6 +8785,9 @@ def handle_message(message):
             if handle_group_reports_menu(chat_id, text, user_state) or incoming_handle(chat_id, text, message, user_state):
                 return
         if handle_ios_invite(chat_id, chat_type, text, current_state, user_data):
+            return
+
+        if handle_collection_channel_menu(chat_id, chat_type, text, current_state, user_data):
             return
 
         # Independent read-only reporting; authorization above remains authoritative.

@@ -51,7 +51,7 @@ class IOSInvitesTest(unittest.TestCase):
         inserts = [(sql, args) for sql, args in (c.args for c in cur.execute.call_args_list if len(c.args) == 2)
                    if "INSERT INTO mellat_ios_web.tickets" in sql]
         self.assertEqual(len(inserts), 1)
-        self.assertIn("interval '3 months'", inserts[0][0])
+        self.assertIn("interval '6 months'", inserts[0][0])
         self.assertEqual(inserts[0][1], (hashlib.sha256(raw.encode("ascii")).hexdigest(), "1234", 14, 9))
         s["return_db_connection"].assert_called_once_with(conn)
 
