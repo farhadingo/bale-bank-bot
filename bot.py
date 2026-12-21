@@ -1559,6 +1559,9 @@ def get_branches_with_official_codes():
         if conn:
             return_db_connection(conn)
 
+LOGIN_BLACKLIST_ERROR = "ورود برای شما امکان پذیر نیست با مدیر سامانه تماس بگیرید"
+
+
 def find_user_by_employee_number(emp_num, with_status=False):
     emp_num = normalize_digits(emp_num)
     conn = None
@@ -1566,12 +1569,16 @@ def find_user_by_employee_number(emp_num, with_status=False):
         conn = get_db_connection()
         with conn.cursor() as cur:
             cur.execute("""
-                SELECT u.id, u.employee_number, u.full_name, u.role, u.title, u.branch_id, b.name, u.is_super_admin
+                SELECT u.id, u.employee_number, u.full_name, u.role, u.title, u.branch_id, b.name, u.is_super_admin,
+                       mellat_android.login_is_blocked(u.employee_number::text), u.is_active
                 FROM users u
                 LEFT JOIN branches b ON u.branch_id = b.id
-                WHERE u.employee_number = %s AND u.is_active = TRUE
+                WHERE u.employee_number = %s
             """, (emp_num,))
             user = cur.fetchone()
+            if user and user[8]:
+                return (None, "blocked") if with_status else None
+            user = user[:8] if user and user[9] else None
             return (user, True) if with_status else user
     except Exception as e:
         logger.exception("find_user_by_employee_number failed: %s", safe_log_value(e))
@@ -1617,6 +1624,10 @@ def bind_user_telegram_id(user_db_id, chat_id):
             if not target:
                 conn.rollback()
                 return False, None, "حساب کاربری فعال نیست یا دیگر وجود ندارد.", {}
+            cur.execute("SELECT mellat_android.login_is_blocked(%s::text)", (target[1],))
+            if cur.fetchone()[0]:
+                conn.rollback()
+                return False, None, LOGIN_BLACKLIST_ERROR, {}
 
             previous_chat_id = target[8]
             cur.execute("""
@@ -1682,12 +1693,16 @@ def find_user_by_telegram_id(chat_id, with_status=False):
         conn = get_db_connection()
         with conn.cursor() as cur:
             cur.execute("""
-                SELECT u.id, u.employee_number, u.full_name, u.role, u.title, u.branch_id, b.name, u.is_super_admin
+                SELECT u.id, u.employee_number, u.full_name, u.role, u.title, u.branch_id, b.name, u.is_super_admin,
+                       mellat_android.login_is_blocked(u.employee_number::text)
                 FROM users u
                 LEFT JOIN branches b ON u.branch_id = b.id
                 WHERE u.telegram_id = %s AND u.is_active = TRUE
             """, (chat_id,))
             user = cur.fetchone()
+            if user and user[8]:
+                return (None, "blocked") if with_status else None
+            user = user[:8] if user else None
             return (user, True) if with_status else user
     except Exception as e:
         logger.exception("find_user_by_telegram_id failed: %s", safe_log_value(e))
@@ -7244,9 +7259,110 @@ def handle_collection_channel_menu(chat_id, chat_type, text, state, user):
     return True
 
 
+def handle_login_blacklist(chat_id, chat_type, text, state, actor, session):
+    menu = "🚫 لیست سیاه"
+    add = "➕ مسدود کردن ورود"
+    remove = "➖ رفع مسدودی ورود"
+    show = "📋 مشاهده لیست سیاه"
+    back = "🔙 خروج از لیست سیاه"
+    confirm = "✅ تأیید"
+    states = ("BLACKLIST_MENU", "BLACKLIST_NUMBER", "BLACKLIST_CONFIRM")
+    if state not in states and not (state == "LOGGED_IN" and text == menu):
+        return False
+    if chat_type != "private" or not (actor.get("is_super_admin") or actor.get("role") == "super_admin"):
+        if chat_type == "private":
+            user_states.update(chat_id, {"state": "LOGGED_IN", "blacklist_pending": None})
+            send_message(chat_id, "این بخش فقط برای سوپرادمین است.")
+        return True
+    keyboard = {"keyboard": [[{"text": add}, {"text": remove}], [{"text": show}], [{"text": back}]], "resize_keyboard": True}
+    next_state = "BLACKLIST_MENU"
+    pending = None
+    if text in (back, "🔙 انصراف"):
+        user_states.update(chat_id, {"state": "LOGGED_IN", "blacklist_pending": None})
+        send_message(chat_id, "به منوی اصلی برگشتید.", get_super_admin_keyboard())
+        return True
+    if text in (add, remove):
+        user_states.update(chat_id, {"state": "BLACKLIST_NUMBER", "blacklist_pending": {"block": text == add}})
+        send_message(chat_id, "شماره کارمندی حساب موردنظر را بفرستید.", get_cancel_keyboard())
+        return True
+    if state == "LOGGED_IN":
+        user_states.update(chat_id, {"state": next_state, "blacklist_pending": None})
+        send_message(chat_id, "🚫 لیست سیاه ورود\nاین محدودیت در ربات، اندروید و وب آیفون اعمال می‌شود.", keyboard)
+        return True
+    pending = session.get("blacklist_pending") or {}
+    if state == "BLACKLIST_NUMBER" and not re.fullmatch(r"[0-9]{1,20}", normalize_digits(text or "")):
+        send_message(chat_id, "لطفاً فقط شماره کارمندی را بفرستید.", get_cancel_keyboard())
+        return True
+    if state == "BLACKLIST_CONFIRM" and text not in (confirm, show):
+        send_message(chat_id, "برای ثبت تغییر، «✅ تأیید» را بزنید یا انصراف دهید.", parse_mode=None)
+        return True
+    conn = None
+    try:
+        conn = get_db_connection()
+        with conn:
+            with conn.cursor() as cur:
+                # Serialize blocks and Bale binding so a target cannot log in mid-change.
+                cur.execute("SELECT pg_advisory_xact_lock(%s)", (AUTH_BIND_ADVISORY_LOCK_KEY,))
+                cur.execute("""SELECT 1 FROM public.users WHERE id=%s AND telegram_id=%s AND is_active
+                    AND (is_super_admin OR role='super_admin')
+                    AND NOT mellat_android.login_is_blocked(employee_number::text)""", (actor["db_id"], chat_id))
+                if not cur.fetchone():
+                    raise PermissionError("Blacklist manager is no longer authorized")
+                if text == show:
+                    cur.execute("""SELECT u.employee_number,u.full_name FROM mellat_android.login_blacklist b
+                        JOIN public.users u ON u.id=b.user_id WHERE b.blocked ORDER BY b.changed_at DESC,b.user_id""")
+                    accounts = cur.fetchall()
+                    message = "🚫 لیست سیاه ورود\n" + ("\n".join(f"{employee} — {name}" for employee,name in accounts)
+                        if accounts else "حساب مسدودشده‌ای وجود ندارد.")
+                    pending = None
+                elif state == "BLACKLIST_NUMBER":
+                    employee = normalize_digits(text)
+                    cur.execute("SELECT id,full_name FROM public.users WHERE employee_number=%s", (employee,))
+                    account = cur.fetchone()
+                    if not account:
+                        message = "حسابی با این شماره کارمندی پیدا نشد."
+                        pending = None
+                    elif account[0] == actor["db_id"]:
+                        message = "برای جلوگیری از قفل شدن پنل، نمی‌توانید حساب خودتان را مسدود کنید."
+                        pending = None
+                    else:
+                        who = "مسدود شود" if pending["block"] else "باز شود"
+                        message = f"ورود «{account[1]}» با شماره {employee} در هر سه سامانه {who}؟"
+                        pending = {"block": pending["block"], "employee": employee, "target": account[0]}
+                        next_state = "BLACKLIST_CONFIRM"
+                        keyboard = {"keyboard": [[{"text": confirm}], [{"text": back}]], "resize_keyboard": True}
+                elif text == confirm and state == "BLACKLIST_CONFIRM":
+                    cur.execute("SELECT id FROM public.users WHERE id=%s AND employee_number=%s FOR UPDATE",
+                                (pending.get("target"),pending.get("employee")))
+                    account = cur.fetchone()
+                    if not account or account[0] == actor["db_id"] or type(pending.get("block")) is not bool:
+                        message = "حساب تغییر کرده است؛ لطفاً دوباره انتخاب کنید."
+                    else:
+                        cur.execute("""INSERT INTO mellat_android.login_blacklist(user_id,blocked,changed_by)
+                            VALUES(%s,%s,%s) ON CONFLICT(user_id) DO UPDATE SET blocked=excluded.blocked,
+                            changed_by=excluded.changed_by,changed_at=now()""",
+                            (account[0],pending["block"],actor["db_id"]))
+                        message = "ورود این حساب در هر سه سامانه مسدود شد." if pending["block"] else "محدودیت ورود این حساب برداشته شد."
+                    pending = None
+                else:
+                    message = "یکی از گزینه‌های لیست سیاه را انتخاب کنید."
+                    pending = None
+        user_states.update(chat_id, {"state": next_state, "blacklist_pending": pending})
+        send_message(chat_id, message, keyboard, parse_mode=None)
+    except Exception:
+        logger.warning("Login blacklist management could not finish")
+        user_states.update(chat_id, {"state": "BLACKLIST_MENU", "blacklist_pending": None})
+        send_message(chat_id, "تنظیم لیست سیاه فعلاً انجام نشد. دوباره تلاش کنید.", keyboard)
+    finally:
+        if conn is not None:
+            return_db_connection(conn)
+    return True
+
+
 def get_super_admin_keyboard():
     return {
         "keyboard": [
+            [{"text": "🚫 لیست سیاه"}],
             [{"text": "⚙ کانال ثبت وصولی"}],
             [{"text": "👥 حضور در گروه"}],
             [{"text": "🔔 مدیریت ورودی‌های روزانه"}],
@@ -8647,6 +8763,9 @@ def handle_message(message):
                 send_message(chat_id, "❌ لطفاً شماره کارمندی را فقط با **اعداد** وارد کنید.\nمثال: ۱۲۳۴۵۶")
                 return
             emp_user, employee_lookup_ok = find_user_by_employee_number(normalized_text, with_status=True)
+            if employee_lookup_ok == "blocked":
+                send_message(chat_id, LOGIN_BLACKLIST_ERROR, remove_keyboard=True)
+                return
             if not employee_lookup_ok:
                 send_message(
                     chat_id,
@@ -8675,6 +8794,9 @@ def handle_message(message):
                     bind_ok, bound_user, bind_message, bind_meta = bind_user_telegram_id(db_id, chat_id)
                     if not bind_ok:
                         user_states.set(chat_id, {"state": "WAITING_FOR_EMP_NUM"})
+                        if bind_message == LOGIN_BLACKLIST_ERROR:
+                            send_message(chat_id, LOGIN_BLACKLIST_ERROR, remove_keyboard=True)
+                            return
                         send_message(
                             chat_id,
                             f"❌ ورود کامل نشد: {bind_message}\n\n"
@@ -8740,6 +8862,9 @@ def handle_message(message):
                     bind_ok, bound_user, bind_message, bind_meta = bind_user_telegram_id(db_id, chat_id)
                     if not bind_ok:
                         user_states.set(chat_id, {"state": "LOGGED_OUT"})
+                        if bind_message == LOGIN_BLACKLIST_ERROR:
+                            send_message(chat_id, LOGIN_BLACKLIST_ERROR, remove_keyboard=True)
+                            return
                         send_message(
                             chat_id,
                             f"❌ ورود کامل نشد: {bind_message}\n\n"
@@ -8803,6 +8928,10 @@ def handle_message(message):
         # نقش و شعبه در هر پیام از دیتابیس تازه‌خوانی می‌شود تا تغییر سطح دسترسی
         # بلافاصله اعمال شود؛ شیوه احراز هویت موجود تغییری نکرده است.
         user, auth_lookup_ok = find_user_by_telegram_id(chat_id, with_status=True)
+        if auth_lookup_ok == "blocked":
+            user_states.set(chat_id, {"state": "WAITING_FOR_EMP_NUM"})
+            send_message(chat_id, LOGIN_BLACKLIST_ERROR, remove_keyboard=True)
+            return
         if not auth_lookup_ok:
             # خطای موقت دیتابیس نباید به‌عنوان انقضای نشست تعبیر شود یا وضعیت
             # معتبر موجود در حافظه را پاک کند.
@@ -8847,6 +8976,8 @@ def handle_message(message):
             return
 
         if handle_collection_channel_menu(chat_id, chat_type, text, current_state, user_data):
+            return
+        if handle_login_blacklist(chat_id, chat_type, text, current_state, user_data, user_state):
             return
 
         # Independent read-only reporting; authorization above remains authoritative.
