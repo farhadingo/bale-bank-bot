@@ -7211,6 +7211,109 @@ def handle_ios_invite(chat_id, chat_type, text, state, user_data):
     return True
 
 
+WEB_CODE_MENU = "🔑 مدیریت کد ورود وب"
+WEB_CODE_ISSUE = "🔢 ساخت کد ۶ رقمی"
+WEB_CODE_REVOKE = "🚫 لغو کد مصرف‌نشده"
+WEB_CODE_STATES = {"WEB_CODE_MENU", "WEB_CODE_ISSUE", "WEB_CODE_REVOKE"}
+WEB_CODE_EDGE = "https://uvpwvhmwuklqqmhgdorx.supabase.co/functions/v1/mellat-ios-web/bot/web-codes"
+
+
+def get_web_code_keyboard():
+    return {
+        "keyboard": [[{"text": WEB_CODE_ISSUE}], [{"text": WEB_CODE_REVOKE}], [{"text": "🔙 انصراف"}]],
+        "resize_keyboard": True,
+    }
+
+
+def change_web_code(issuer_id, chat_id, employee, issue):
+    ticket = secrets.token_urlsafe(32)
+    digest = hashlib.sha256(ticket.encode("ascii")).hexdigest()
+    conn = get_db_connection()
+    try:
+        with conn:
+            with conn.cursor() as cur:
+                cur.execute("SET LOCAL statement_timeout='4s'")
+                cur.execute("DELETE FROM mellat_ios_web.bot_code_requests WHERE expires<=now()")
+                cur.execute("""
+                    INSERT INTO mellat_ios_web.bot_code_requests(digest,issuer,chat_id,employee,action)
+                    SELECT %s, u.id, u.telegram_id, %s, %s FROM public.users u
+                    WHERE u.id=%s AND u.telegram_id=%s AND u.is_active
+                      AND (u.is_super_admin IS TRUE OR u.role='super_admin')
+                      AND NOT mellat_android.login_is_blocked(u.employee_number::text)
+                """, (digest, employee, "issue" if issue else "revoke", issuer_id, chat_id))
+                if cur.rowcount != 1:
+                    return "forbidden", None
+    finally:
+        return_db_connection(conn)
+    response = requests.post(WEB_CODE_EDGE, json={"ticket": ticket},
+                             timeout=(4, 10), allow_redirects=False)
+    if response.status_code in (401, 403, 404):
+        return {401: "forbidden", 403: "blocked", 404: "missing"}[response.status_code], None
+    if response.status_code != 200:
+        return "unavailable", None
+    data = response.json()
+    if issue:
+        pin = data.get("code")
+        if isinstance(pin, str) and re.fullmatch(r"[0-9]{6}", pin) and data.get("url") == IOS_INVITE_ORIGIN:
+            return "issued", pin
+        return "unavailable", None
+    return ("revoked" if data.get("revoked") is True else "none"), None
+
+
+def handle_web_code(chat_id, chat_type, text, state, user):
+    if state not in WEB_CODE_STATES and not (state == "LOGGED_IN" and text == WEB_CODE_MENU):
+        return False
+    if chat_type != "private":
+        return True
+    if not (user.get("is_super_admin") or user.get("role") == "super_admin"):
+        if state in WEB_CODE_STATES:
+            user_states.update(chat_id, {"state": "LOGGED_IN"})
+        send_message(chat_id, "⛔ این بخش فقط برای سوپرادمین است.")
+        return True
+    keyboard = get_web_code_keyboard()
+    if text == "🔙 انصراف":
+        user_states.update(chat_id, {"state": "LOGGED_IN"})
+        send_message(chat_id, "به منوی اصلی برگشتید.", get_super_admin_keyboard())
+        return True
+    if state == "LOGGED_IN" or text == WEB_CODE_MENU:
+        user_states.update(chat_id, {"state": "WEB_CODE_MENU"})
+        send_message(chat_id, "🔑 مدیریت کد ورود وب\nبرای ورود همکاران از مرورگر اندروید یا آیفون.", keyboard)
+        return True
+    if state == "WEB_CODE_MENU":
+        if text not in (WEB_CODE_ISSUE, WEB_CODE_REVOKE):
+            send_message(chat_id, "یکی از گزینه‌ها را انتخاب کنید.", keyboard)
+            return True
+        issue = text == WEB_CODE_ISSUE
+        user_states.update(chat_id, {"state": "WEB_CODE_ISSUE" if issue else "WEB_CODE_REVOKE"})
+        hint = "\nساخت کد جدید، کد مصرف‌نشدهٔ قبلی را جایگزین می‌کند." if issue else ""
+        send_message(chat_id, "شمارهٔ کارمندی حساب مقصد را وارد کنید:" + hint, get_cancel_keyboard())
+        return True
+    employee = normalize_digits(text or "").strip()
+    if not re.fullmatch(r"[0-9]{1,20}", employee):
+        send_message(chat_id, "شمارهٔ کارمندی معتبر وارد کنید.", get_cancel_keyboard())
+        return True
+    try:
+        result, pin = change_web_code(user["db_id"], chat_id, employee, state == "WEB_CODE_ISSUE")
+    except Exception:
+        logger.warning("Web login code request from bot did not finish")
+        result, pin = "unavailable", None
+    user_states.update(chat_id, {"state": "WEB_CODE_MENU"})
+    if result == "issued" and pin:
+        send_message(chat_id, f"🔑 کد ورود وب: {pin}\n{IOS_INVITE_ORIGIN}\n\n"
+                     "این کد یک‌بارمصرف است و تا ۳ ماه اعتبار دارد. "
+                     "لینک و کد را فقط در گفت‌وگوی خصوصی برای صاحب حساب بفرستید.",
+                     keyboard, parse_mode=None)
+    else:
+        label = {"missing": "حساب فعالی با این شماره پیدا نشد.",
+                 "revoked": "کد مصرف‌نشده لغو شد. نشست‌های فعال تغییری نکردند.",
+                 "none": "کد مصرف‌نشده‌ای برای این حساب پیدا نشد.",
+                 "blocked": LOGIN_BLACKLIST_ERROR,
+                 "forbidden": "دسترسی به این عملیات مجاز نیست."}
+        send_message(chat_id, label.get(result, "نتیجهٔ درخواست دریافت نشد. در صورت نیاز دوباره کد جدید بسازید."),
+                     keyboard, parse_mode=None)
+    return True
+
+
 def handle_collection_channel_menu(chat_id, chat_type, text, state, user):
     menu = "⚙ کانال ثبت وصولی"
     choices = {"ربات و اپلیکیشن": (True, True), "فقط اپلیکیشن و وب آیفون": (False, True), "فقط ربات بله": (True, False)}
@@ -7371,7 +7474,7 @@ def get_super_admin_keyboard():
             [{"text": "👥 مدیریت کاربران"}, {"text": "📊 مدیریت گزارش‌ها"}],
             [{"text": "👥 مدیریت معاونین"}, {"text": "📋 مشاهده لاگ‌ها"}],
             [{"text": "📣 مرکز پیام‌رسانی"}],
-            [{"text": IOS_INVITE_MENU}],
+            [{"text": IOS_INVITE_MENU}, {"text": WEB_CODE_MENU}],
             [{"text": "🔁 مدیریت جابه‌جایی معاونان"}],
             [{"text": "📊 گزارش امروز"}, {"text": "📈 گزارش ۱۰ روز اخیر"}],
             [{"text": "🏆 رتبه‌بندی شعب"}, {"text": "💹 آمار مفصل امروز"}],
@@ -8972,6 +9075,8 @@ def handle_message(message):
                 return
             if handle_group_reports_menu(chat_id, text, user_state) or incoming_handle(chat_id, text, message, user_state):
                 return
+        if handle_web_code(chat_id, chat_type, text, current_state, user_data):
+            return
         if handle_ios_invite(chat_id, chat_type, text, current_state, user_data):
             return
 
