@@ -7792,56 +7792,53 @@ def send_scheduled_report_to_group(report_kind, text, parse_mode):
         logger.warning("Scheduled group report failed: %s (%s)", report_kind, type(exc).__name__)
 
 
+def build_evening_report(day):
+    from evening_report import format_report
+
+    # Include preceding working days for streaks and comparisons across month boundaries.
+    start = _shamsi_string(add_days_to_shamsi(day[:8] + '01', -31))
+    conn = get_db_connection()
+    try:
+        with conn, conn.cursor() as cur:
+            cur.execute("SELECT shamsi_date FROM holidays WHERE shamsi_date BETWEEN %s AND %s",
+                        (start, day))
+            days = _working_dates(start, day, {row[0] for row in cur.fetchall()})
+            if not days or days[-1] != day:
+                return None
+            # One snapshot for amounts, attendance and rankings; retain branches without rows.
+            cur.execute("""
+                SELECT b.id, b.name, c.shamsi_date, c.deputy_amount, c.others_amount, c.total_amount
+                FROM branches b LEFT JOIN collections c
+                  ON c.branch_id = b.id AND c.shamsi_date BETWEEN %s AND %s
+                ORDER BY b.name, b.id, c.shamsi_date
+            """, (start, day))
+            rows = cur.fetchall()
+    finally:
+        return_db_connection(conn)
+    return format_report(day, get_shamsi_date_formatted(day), days, rows, escape_markdown)
+
+
 def send_daily_report_to_admins():
     if not get_bot_status() or not get_auto_report_status():
-        return
-    shamsi_today = get_shamsi_date()
-    if is_holiday(shamsi_today):
-        return
-    analysis = get_today_performance_analysis()
-    if not analysis:
         return
     admins = get_all_admins()
     if not admins:
         return
-    msg = format_end_of_day_report(analysis, shamsi_today)
+    msg = build_evening_report(get_shamsi_date())
+    if not msg:
+        return
     for admin in admins:
         admin_id = admin[1]
         if admin_id:
             send_message(admin_id, msg)
 
 
-def format_end_of_day_report(analysis, shamsi_today, *, for_group=False):
-    bold = '*' if for_group else '**'
-    msg = f"📊 {bold}گزارش پایان روز{bold} - {get_shamsi_date_formatted(shamsi_today)}\n"
-    msg += f"━━━━━━━━━━━━━━━━━━\n"
-    msg += f"💰 کل وصول استان: {analysis['today_total']//1_000_000:,.0f} میلیون ریال\n"
-    msg += f"🏢 تعداد شعب ثبت‌کننده: {analysis['branches_count']}\n"
-    msg += f"👤 سهم معاونین: {analysis['deputy_total']//1_000_000:,.0f} میلیون ریال\n"
-    msg += f"👥 سهم همکاران: {analysis['others_total']//1_000_000:,.0f} میلیون ریال\n\n"
-    if analysis['branch_data']:
-        msg += f"🏆 {bold}۵ شعبه برتر امروز{bold}\n"
-        for i, (name, amount) in enumerate(analysis['branch_data'][:5], 1):
-            if for_group:
-                name = escape_markdown(name)
-            msg += f"{i}. {name}: {amount//1_000_000:,.0f} میلیون ریال\n"
-    msg += f"\n📈 {bold}تحلیل مدیریتی{bold}\n"
-    detail = generate_management_analysis(analysis)
-    msg += escape_markdown(detail) if for_group else detail
-    return msg
-
-
 def send_end_of_day_to_group():
     if not os.getenv('REPORTS_GROUP_CHAT_ID', '').strip() or not get_bot_status():
         return
-    day = get_shamsi_date()
-    if group_report_holiday(day):
-        return
-    analysis = get_today_performance_analysis()
-    if not analysis:
-        logger.warning("Group end-of-day report skipped: analysis unavailable")
-        return
-    send_scheduled_report_to_group('end_of_day', format_end_of_day_report(analysis, day, for_group=True), 'Markdown')
+    msg = build_evening_report(get_shamsi_date())
+    if msg:
+        send_scheduled_report_to_group('end_of_day', msg, 'Markdown')
 
 
 def send_unreported_to_group():
@@ -8703,7 +8700,7 @@ def start_scheduler():
     )
     scheduler.add_job(
         send_daily_report_to_admins,
-        CronTrigger(hour=17, minute=30),
+        CronTrigger(hour=20, minute=0, timezone=IRAN_TZ),
         id='daily_report_job',
         replace_existing=True
     )
